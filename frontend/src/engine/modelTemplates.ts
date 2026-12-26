@@ -27,7 +27,7 @@ export function buildModelFromWizard(opts: NewModelOptions): ModelIR {
   }
 
   if (opts.skeleton === 'token_vit') {
-    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('vit')) ?? BUILTIN_PRESETS[0]);
+    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('vit')) ?? BUILTIN_PRESETS[1]);
     base.name = cleanName;
     base.description = desc;
     for (const n of base.macro_graph.nodes) {
@@ -45,7 +45,7 @@ export function buildModelFromWizard(opts: NewModelOptions): ModelIR {
   }
 
   if (opts.skeleton === 'grid_cnn') {
-    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('unet')) ?? BUILTIN_PRESETS[1]);
+    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('unet')) ?? BUILTIN_PRESETS[0]);
     base.name = cleanName;
     base.description = desc;
     for (const n of base.macro_graph.nodes) {

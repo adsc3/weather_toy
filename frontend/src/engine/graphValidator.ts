@@ -248,6 +248,56 @@ function inferOp(
       if (inp.dims[1] !== exp) return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] トークン数 ${inp.dims[1]} ≠ 期待値 ${exp}`] };
       return { outs: { out: fmt('Grid', [1, latSize, lonSize, od]) }, params: dIn * ps * ps * od + ps * ps * od, flops: 2 * exp * dIn * ps * ps * od, errs };
     }
+    case 'GridToTokens': {
+      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です（現在: ${inp.domain}）。`] };
+      const h = inp.dims[1];
+      const w = inp.dims[2];
+      const nTok = h * w;
+      const pe = String(p.pos_embed ?? 'sin2d');
+      const params = pe === 'learned' ? nTok * dIn : 0;
+      const flops = pe !== 'none' ? nTok * dIn : 0;
+      return { outs: { out: fmt('Tokens', [1, nTok, dIn]) }, params, flops, errs };
+    }
+    case 'TokensToGrid': {
+      if (inp.domain !== 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Tokens 入力が必要です（現在: ${inp.domain}）。`] };
+      const nTok = inp.dims[1];
+      const rawDiv = p.scale_div ?? 'auto';
+      let targetHW: [number, number] | null = null;
+      if (String(rawDiv) === 'auto') {
+        for (const s of [1, 2, 4, 8, 16]) {
+          const th = Math.ceil(latSize / s);
+          const tw = Math.ceil(lonSize / s);
+          if (th * tw === nTok) {
+            targetHW = [th, tw];
+            break;
+          }
+        }
+      } else {
+        const s = Math.max(1, Number(rawDiv));
+        const th = Math.ceil(latSize / s);
+        const tw = Math.ceil(lonSize / s);
+        if (th * tw === nTok) {
+          targetHW = [th, tw];
+        } else {
+          return {
+            outs: {},
+            params: 0,
+            flops: 0,
+            errs: [`[${scope}:${node.id}] トークン数 ${nTok} は scale_div=${s} の格子 ${th}×${tw} (${th * tw}) と不一致です。`],
+          };
+        }
+      }
+      if (!targetHW) {
+        const cands = [1, 2, 4, 8].map((s) => `÷${s}=${Math.ceil(latSize / s) * Math.ceil(lonSize / s)}`).join(', ');
+        return {
+          outs: {},
+          params: 0,
+          flops: 0,
+          errs: [`[${scope}:${node.id}] トークン数 ${nTok} に対応する格子サイズを自動特定できません（候補: ${cands}）。`],
+        };
+      }
+      return { outs: { out: fmt('Grid', [1, targetHW[0], targetHW[1], dIn]) }, params: 0, flops: 0, errs };
+    }
     case 'GridDownsample': {
       if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です。`] };
       const sc = Math.max(2, Number(p.scale ?? 2));
@@ -273,6 +323,12 @@ function inferOp(
       }
       return { outs: { out: inp }, params: op === 'RMSNorm' ? dIn : 2 * dIn, flops: 4 * spatialSize(inp) * dIn, errs };
     }
+    case 'Activation': {
+      return { outs: { out: inp }, params: 0, flops: spatialSize(inp) * dIn, errs };
+    }
+    case 'Dropout': {
+      return { outs: { out: inp }, params: 0, flops: 0, errs };
+    }
     case 'MultiHeadSelfAttention': {
       if (inp.domain !== 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Tokens 入力が必要です（現在: ${inp.domain}）。`] };
       const heads = Math.max(1, Number(p.heads ?? 4));
@@ -283,8 +339,11 @@ function inferOp(
     case 'CircularConv2d': {
       if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です（現在: ${inp.domain}）。`] };
       const k = Math.max(1, Number(p.kernel_size ?? 3));
-      const od = Number(p.out_dim ?? dIn);
-      return { outs: { out: fmt('Grid', [1, inp.dims[1], inp.dims[2], od]) }, params: k * k * dIn * od + od, flops: 2 * inp.dims[1] * inp.dims[2] * k * k * dIn * od, errs };
+      const depthwise = Boolean(p.depthwise);
+      const od = depthwise ? dIn : Number(p.out_dim ?? dIn);
+      const params = depthwise ? k * k * dIn + dIn : k * k * dIn * od + od;
+      const flops = depthwise ? 2 * inp.dims[1] * inp.dims[2] * k * k * dIn : 2 * inp.dims[1] * inp.dims[2] * k * k * dIn * od;
+      return { outs: { out: fmt('Grid', [1, inp.dims[1], inp.dims[2], od]) }, params, flops, errs };
     }
     case 'SpectralConv2d': {
       if (inp.domain === 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid または Spectral 入力が必要です。`] };
@@ -544,6 +603,20 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
           });
           vitWarnEmitted = true;
         }
+      }
+    } else if (node.op === 'GridToTokens') {
+      const outSh = shapes.out;
+      const nTok = outSh && outSh.domain === 'Tokens' ? outSh.dims[1] : latSize * lonSize;
+      if (!vitWarnEmitted && nTok > 2048) {
+        warnings.push({
+          severity: 'warn',
+          code: 'VIT_TOKEN_EXPLOSION',
+          title: `GridToTokens のトークン数が過大です (${nTok.toLocaleString()} tokens)`,
+          message: `GridToTokens が ${nTok.toLocaleString()} tokens を出力しています。後段に MultiHeadSelfAttention がある場合は O(N²) の計算量・VRAM が急増するため、手前に GridDownsample を挟むことを推奨します。`,
+          scope,
+          node_id: node.id,
+        });
+        vitWarnEmitted = true;
       }
     } else if (node.op === 'GridDownsample') {
       const sc = Math.max(2, Number(node.params.scale ?? 2));

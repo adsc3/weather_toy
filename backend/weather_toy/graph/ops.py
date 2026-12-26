@@ -128,14 +128,66 @@ class Unpatchify(nn.Module):
         return x
 
 
+class GridToTokens(nn.Module):
+    """Pure reshape Grid [B, H, W, D] -> Tokens [B, H*W, D] with optional 2D pos_embed."""
+
+    def __init__(
+        self,
+        dim: int,
+        lat: int = 32,
+        lon: int = 64,
+        pos_embed: str = "sin2d",
+    ) -> None:
+        super().__init__()
+        self.lat = lat
+        self.lon = lon
+        self.pos_mode = pos_embed
+        if pos_embed == "learned":
+            self.pos = nn.Parameter(torch.zeros(1, lat * lon, dim))
+            nn.init.trunc_normal_(self.pos, std=0.02)
+        elif pos_embed == "sin2d":
+            self.register_buffer("pos", PatchEmbed._build_sin2d(lat, lon, dim))
+        else:
+            self.pos = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, h, w, c = x.shape
+        tok = x.reshape(b, h * w, c)
+        if self.pos is not None and self.pos.shape[1] == h * w:
+            return tok + self.pos
+        return tok
+
+
+class TokensToGrid(nn.Module):
+    """Pure reshape Tokens [B, H*W, D] -> Grid [B, H, W, D]."""
+
+    def __init__(self, lat: int = 32, lon: int = 64) -> None:
+        super().__init__()
+        self.lat = lat
+        self.lon = lon
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, c = x.shape
+        if n != self.lat * self.lon:
+            raise ValueError(
+                f"TokensToGrid expected {self.lat * self.lon} tokens ({self.lat}x{self.lon}), got {n}"
+            )
+        return x.reshape(b, self.lat, self.lon, c)
+
+
 def spherical_pad_2d(x_nchw: torch.Tensor, pad: int, mode: str = "spherical") -> torch.Tensor:
     if pad == 0:
         return x_nchw
     if mode == "zero":
         return F.pad(x_nchw, (pad, pad, pad, pad), mode="constant", value=0.0)
-    # Periodic longitude wrap (0 deg <-> 360 deg)
-    x = F.pad(x_nchw, (pad, pad, 0, 0), mode="circular")
-    if mode == "cylindrical":
+    # Periodic longitude wrap (0 deg <-> 360 deg), safe even if pad >= W on tiny downsampled grids
+    x = x_nchw
+    rem_w = pad
+    while rem_w > 0:
+        step = min(rem_w, max(1, x.shape[-1] - 1))
+        x = F.pad(x, (step, step, 0, 0), mode="circular")
+        rem_w -= step
+    if mode == "cylindrical" or pad > x.shape[2]:
         return F.pad(x, (0, 0, pad, pad), mode="replicate")
     # Spherical pole-crossing wrap: roll longitude by 180 deg across north & south poles
     half_lon = x.shape[-1] // 2
@@ -146,12 +198,29 @@ def spherical_pad_2d(x_nchw: torch.Tensor, pad: int, mode: str = "spherical") ->
 
 class CircularConv2d(nn.Module):
     def __init__(
-        self, in_dim: int, out_dim: int, kernel_size: int = 3, pad_mode: str = "spherical"
+        self,
+        in_dim: int,
+        out_dim: int,
+        kernel_size: int = 3,
+        pad_mode: str = "spherical",
+        dilation: int = 1,
+        depthwise: bool = False,
     ) -> None:
         super().__init__()
-        self.pad = kernel_size // 2
+        self.dilation = max(1, int(dilation))
+        self.depthwise = bool(depthwise)
+        self.pad = (kernel_size // 2) * self.dilation
         self.pad_mode = pad_mode
-        self.conv = nn.Conv2d(in_dim, out_dim, kernel_size=kernel_size, padding=0)
+        actual_out = in_dim if self.depthwise else out_dim
+        groups = in_dim if self.depthwise else 1
+        self.conv = nn.Conv2d(
+            in_dim,
+            actual_out,
+            kernel_size=kernel_size,
+            padding=0,
+            dilation=self.dilation,
+            groups=groups,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = x.permute(0, 3, 1, 2)

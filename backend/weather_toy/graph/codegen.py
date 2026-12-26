@@ -178,14 +178,54 @@ class Unpatchify(nn.Module):
         return x
 
 
+class GridToTokens(nn.Module):
+    def __init__(self, dim: int, lat: int = 32, lon: int = 64, pos_embed: str = "sin2d") -> None:
+        super().__init__()
+        self.lat = lat
+        self.lon = lon
+        self.pos_mode = pos_embed
+        if pos_embed == "learned":
+            self.pos = nn.Parameter(torch.zeros(1, lat * lon, dim))
+            nn.init.trunc_normal_(self.pos, std=0.02)
+        elif pos_embed == "sin2d":
+            self.register_buffer("pos", PatchEmbed._build_sin2d(lat, lon, dim))
+        else:
+            self.pos = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, h, w, c = x.shape
+        tok = x.reshape(b, h * w, c)
+        if self.pos is not None and self.pos.shape[1] == h * w:
+            return tok + self.pos
+        return tok
+
+
+class TokensToGrid(nn.Module):
+    def __init__(self, lat: int = 32, lon: int = 64) -> None:
+        super().__init__()
+        self.lat = lat
+        self.lon = lon
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, n, c = x.shape
+        if n != self.lat * self.lon:
+            raise ValueError(f"TokensToGrid expected {self.lat * self.lon} tokens, got {n}")
+        return x.reshape(b, self.lat, self.lon, c)
+
+
 def spherical_pad_2d(x_nchw: torch.Tensor, pad: int, mode: str = "spherical") -> torch.Tensor:
     if pad == 0:
         return x_nchw
     if mode == "zero":
         return F.pad(x_nchw, (pad, pad, pad, pad), mode="constant", value=0.0)
     # Periodic longitude wrap (0 deg <-> 360 deg)
-    x = F.pad(x_nchw, (pad, pad, 0, 0), mode="circular")
-    if mode == "cylindrical":
+    x = x_nchw
+    rem_w = pad
+    while rem_w > 0:
+        step = min(rem_w, max(1, x.shape[-1] - 1))
+        x = F.pad(x, (step, step, 0, 0), mode="circular")
+        rem_w -= step
+    if mode == "cylindrical" or pad > x.shape[2]:
         return F.pad(x, (0, 0, pad, pad), mode="replicate")
     # Spherical pole-crossing wrap: roll longitude by 180 deg across north/south poles
     half_lon = x.shape[-1] // 2
@@ -195,11 +235,30 @@ def spherical_pad_2d(x_nchw: torch.Tensor, pad: int, mode: str = "spherical") ->
 
 
 class CircularConv2d(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int, kernel_size: int = 3, pad_mode: str = "spherical") -> None:
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        kernel_size: int = 3,
+        pad_mode: str = "spherical",
+        dilation: int = 1,
+        depthwise: bool = False,
+    ) -> None:
         super().__init__()
-        self.pad = kernel_size // 2
+        self.dilation = max(1, int(dilation))
+        self.depthwise = bool(depthwise)
+        self.pad = (kernel_size // 2) * self.dilation
         self.pad_mode = pad_mode
-        self.conv = nn.Conv2d(in_dim, out_dim, kernel_size=kernel_size, padding=0)
+        actual_out = in_dim if self.depthwise else out_dim
+        groups = in_dim if self.depthwise else 1
+        self.conv = nn.Conv2d(
+            in_dim,
+            actual_out,
+            kernel_size=kernel_size,
+            padding=0,
+            dilation=self.dilation,
+            groups=groups,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = x.permute(0, 3, 1, 2)
@@ -342,6 +401,8 @@ def _emit_module_init(
     c_prog: int,
     lat_size: int = 32,
     lon_size: int = 64,
+    in_shape: Any | None = None,
+    out_shape: Any | None = None,
 ) -> str:
     p = node.params
     op = node.op
@@ -349,11 +410,22 @@ def _emit_module_init(
         ps = int(p.get("patch_size", 2))
         ed = int(p.get("embed_dim", 128))
         pe = repr(str(p.get("pos_embed", "sin2d")))
-        return f"PatchEmbed({in_dim}, {ed}, patch_size={ps}, lat={lat_size}, lon={lon_size}, pos_embed={pe})"
+        in_h = in_shape.dims[1] if (in_shape is not None and in_shape.domain == "Grid") else lat_size
+        in_w = in_shape.dims[2] if (in_shape is not None and in_shape.domain == "Grid") else lon_size
+        return f"PatchEmbed({in_dim}, {ed}, patch_size={ps}, lat={in_h}, lon={in_w}, pos_embed={pe})"
     if op == "Unpatchify":
         ps = int(p.get("patch_size", 2))
         od = int(p.get("out_dim", out_dim))
         return f"Unpatchify({in_dim}, {od}, patch_size={ps}, lat={lat_size}, lon={lon_size})"
+    if op == "GridToTokens":
+        pe = repr(str(p.get("pos_embed", "sin2d")))
+        in_h = in_shape.dims[1] if (in_shape is not None and in_shape.domain == "Grid") else lat_size
+        in_w = in_shape.dims[2] if (in_shape is not None and in_shape.domain == "Grid") else lon_size
+        return f"GridToTokens({in_dim}, lat={in_h}, lon={in_w}, pos_embed={pe})"
+    if op == "TokensToGrid":
+        out_h = out_shape.dims[1] if (out_shape is not None and out_shape.domain == "Grid") else lat_size
+        out_w = out_shape.dims[2] if (out_shape is not None and out_shape.domain == "Grid") else lon_size
+        return f"TokensToGrid(lat={out_h}, lon={out_w})"
     if op == "GridDownsample":
         sc = int(p.get("scale", 2))
         od = int(p.get("out_dim", in_dim))
@@ -368,16 +440,34 @@ def _emit_module_init(
         return f"RMSNorm({in_dim}, eps={float(p.get('eps', 1e-6))})"
     if op == "GroupNorm":
         return f"GroupNormCL({in_dim}, groups={int(p.get('groups', 8))})"
+    if op == "Activation":
+        act = str(p.get("act", "gelu")).lower()
+        if act == "silu":
+            return "nn.SiLU()"
+        if act == "relu":
+            return "nn.ReLU()"
+        if act == "tanh":
+            return "nn.Tanh()"
+        return "nn.GELU()"
+    if op == "Dropout":
+        return f"nn.Dropout(p={max(0.0, min(0.8, float(p.get('p', 0.1))))})"
     if op == "MultiHeadSelfAttention":
         return (
             f"MultiHeadSelfAttention({in_dim}, heads={int(p.get('heads', 4))}, "
             f"dropout={float(p.get('dropout', 0.0))})"
         )
     if op == "CircularConv2d":
+        dilation = max(1, int(p.get("dilation", 1)))
+        depthwise = bool(p.get("depthwise", False))
+        extra = ""
+        if dilation != 1:
+            extra += f", dilation={dilation}"
+        if depthwise:
+            extra += ", depthwise=True"
         return (
             f"CircularConv2d({in_dim}, {int(p.get('out_dim', in_dim))}, "
             f"kernel_size={int(p.get('kernel_size', 3))}, "
-            f"pad_mode={repr(str(p.get('pad_mode', 'spherical')))})"
+            f"pad_mode={repr(str(p.get('pad_mode', 'spherical')))}{extra})"
         )
     if op == "SpectralConv2d":
         return (
@@ -430,10 +520,12 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
             attr = _safe_ident(node.id)
             preds = incoming.get(node.id, [])
             in_d = "in_dim"
+            in_s = None
             if preds:
                 src_s = shapes.get(preds[0].source, {})
                 sh = src_s.get(preds[0].source_handle) or src_s.get("out")
                 if sh is not None:
+                    in_s = sh
                     in_d = str(sh.dims[-1])
             out_s = shapes.get(node.id, {}).get("out")
             out_d = out_s.dims[-1] if out_s is not None else c_prog
@@ -444,6 +536,8 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
                 c_prog,
                 lat_size=lat_size,
                 lon_size=lon_size,
+                in_shape=in_s,
+                out_shape=out_s,
             )
             if in_d == "in_dim":
                 expr = expr.replace(f"({c_total},", "(in_dim,", 1)
@@ -519,6 +613,7 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
             continue
         preds = macro_incoming.get(node.id, [])
         in_d = c_total
+        in_s = None
         if preds:
             primary_edge = (
                 next((e for e in preds if e.target_handle in ("delta", "in")), preds[0])
@@ -528,6 +623,7 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
             src_sh = val.macro_node_shapes.get(primary_edge.source, {})
             sh = src_sh.get(primary_edge.source_handle) or src_sh.get("out")
             if sh is not None:
+                in_s = sh
                 in_d = sh.dims[-1]
         if node.op == "Subgraph":
             ref = str(node.params.get("ref", ""))
@@ -556,7 +652,7 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
             out_s = val.macro_node_shapes.get(node.id, {}).get("out")
             out_d = out_s.dims[-1] if out_s is not None else c_prog
             lines.append(
-                f"        self.{attr} = {_emit_module_init(node, in_d, out_d, c_prog, lat_size=lat_size, lon_size=lon_size)}"
+                f"        self.{attr} = {_emit_module_init(node, in_d, out_d, c_prog, lat_size=lat_size, lon_size=lon_size, in_shape=in_s, out_shape=out_s)}"
             )
 
     lines.append("")

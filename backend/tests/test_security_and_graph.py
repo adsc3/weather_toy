@@ -311,6 +311,126 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
         self.assertIn("self.lsa(h_p1, h_p2)", code)
         self.assertIn("ForecastHead(16, out_vars", code)
 
+    def test_default_preset_is_unet(self) -> None:
+        presets = server.load_presets()
+        self.assertGreaterEqual(len(presets), 3)
+        self.assertEqual(presets[0].name, "tiny-unet-spherical")
+
+    def test_patch_free_hybrid_and_new_ops_validate_codegen_and_compile(self) -> None:
+        """CNN-Downsample -> GridToTokens -> MHSA -> TokensToGrid -> Depthwise ConvNeXt-style block."""
+        ir = ModelIR(
+            name="hybrid-no-patch",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="enc", op="Subgraph", params={"ref": "cnn_tok_enc"}),
+                    NodeSpec(id="proc", op="Subgraph", params={"ref": "tok_attn_block"}),
+                    NodeSpec(id="dec", op="Subgraph", params={"ref": "tok_cnn_dec"}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "residual_diff_norm"}),
+                ],
+                edges=[
+                    EdgeSpec(id="m1", source="in", source_handle="x", target="enc", target_handle="in"),
+                    EdgeSpec(id="m2", source="enc", source_handle="out", target="proc", target_handle="in"),
+                    EdgeSpec(id="m3", source="proc", source_handle="out", target="dec", target_handle="in"),
+                    EdgeSpec(id="m4", source="dec", source_handle="out", target="head", target_handle="delta"),
+                    EdgeSpec(id="m5", source="in", source_handle="prog_last", target="head", target_handle="base"),
+                ],
+            ),
+            subgraphs={
+                "cnn_tok_enc": GraphSpec(
+                    domain="Grid",
+                    nodes=[
+                        NodeSpec(id="i", op="Input", params={"port": "in"}),
+                        NodeSpec(id="c1", op="CircularConv2d", params={"kernel_size": 3, "out_dim": 32, "pad_mode": "spherical"}),
+                        NodeSpec(id="act1", op="Activation", params={"act": "silu"}),
+                        NodeSpec(id="down", op="GridDownsample", params={"scale": 2, "out_dim": 64}),
+                        NodeSpec(id="dw", op="CircularConv2d", params={"kernel_size": 7, "dilation": 2, "depthwise": True, "out_dim": 128, "pad_mode": "spherical"}),
+                        NodeSpec(id="g2t", op="GridToTokens", params={"pos_embed": "sin2d"}),
+                        NodeSpec(id="o", op="Output", params={"port": "out"}),
+                    ],
+                    edges=[
+                        EdgeSpec(id="e1", source="i", source_handle="out", target="c1", target_handle="in"),
+                        EdgeSpec(id="e2", source="c1", source_handle="out", target="act1", target_handle="in"),
+                        EdgeSpec(id="e3", source="act1", source_handle="out", target="down", target_handle="in"),
+                        EdgeSpec(id="e4", source="down", source_handle="out", target="dw", target_handle="in"),
+                        EdgeSpec(id="e5", source="dw", source_handle="out", target="g2t", target_handle="in"),
+                        EdgeSpec(id="e6", source="g2t", source_handle="out", target="o", target_handle="in"),
+                    ],
+                ),
+                "tok_attn_block": GraphSpec(
+                    domain="Tokens",
+                    nodes=[
+                        NodeSpec(id="i", op="Input", params={"port": "in"}),
+                        NodeSpec(id="ln", op="LayerNorm", params={"eps": 1e-5}),
+                        NodeSpec(id="attn", op="MultiHeadSelfAttention", params={"heads": 4, "dropout": 0.0}),
+                        NodeSpec(id="drop", op="Dropout", params={"p": 0.1}),
+                        NodeSpec(id="add", op="Add"),
+                        NodeSpec(id="o", op="Output", params={"port": "out"}),
+                    ],
+                    edges=[
+                        EdgeSpec(id="t1", source="i", source_handle="out", target="ln", target_handle="in"),
+                        EdgeSpec(id="t2", source="ln", source_handle="out", target="attn", target_handle="in"),
+                        EdgeSpec(id="t3", source="attn", source_handle="out", target="drop", target_handle="in"),
+                        EdgeSpec(id="t4", source="i", source_handle="out", target="add", target_handle="a"),
+                        EdgeSpec(id="t5", source="drop", source_handle="out", target="add", target_handle="b"),
+                        EdgeSpec(id="t6", source="add", source_handle="out", target="o", target_handle="in"),
+                    ],
+                ),
+                "tok_cnn_dec": GraphSpec(
+                    domain="Tokens",
+                    nodes=[
+                        NodeSpec(id="i", op="Input", params={"port": "in"}),
+                        NodeSpec(id="t2g", op="TokensToGrid", params={"scale_div": "auto"}),
+                        NodeSpec(id="up", op="GridUpsample", params={"scale": 2, "out_dim": 32}),
+                        NodeSpec(id="o", op="Output", params={"port": "out"}),
+                    ],
+                    edges=[
+                        EdgeSpec(id="d1", source="i", source_handle="out", target="t2g", target_handle="in"),
+                        EdgeSpec(id="d2", source="t2g", source_handle="out", target="up", target_handle="in"),
+                        EdgeSpec(id="d3", source="up", source_handle="out", target="o", target_handle="in"),
+                    ],
+                ),
+            },
+        )
+        ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+        val = validate_and_infer(ir, ds)
+        self.assertTrue(val.valid, val.errors)
+        # Depthwise conv keeps channel dim=64 even though out_dim param was 128
+        self.assertEqual(val.subgraph_node_shapes["cnn_tok_enc"]["dw"]["out"].dims, [1, 16, 32, 64])
+        self.assertEqual(val.subgraph_node_shapes["cnn_tok_enc"]["g2t"]["out"].dims, [1, 512, 64])
+        self.assertEqual(val.subgraph_node_shapes["tok_cnn_dec"]["t2g"]["out"].dims, [1, 16, 32, 64])
+        self.assertEqual(val.subgraph_node_shapes["tok_cnn_dec"]["up"]["out"].dims, [1, 32, 64, 32])
+
+        code = generate_pytorch_code(ir, ds)
+        ast.parse(code)
+        self.assertIn("GridToTokens(64, lat=16, lon=32, pos_embed='sin2d')", code)
+        self.assertIn("TokensToGrid(lat=16, lon=32)", code)
+        self.assertIn("nn.SiLU()", code)
+        self.assertIn("nn.Dropout(p=0.1)", code)
+        self.assertIn("dilation=2, depthwise=True", code)
+
+        # Also check odd-lat 240x121 auto resolution matching & high-token warning
+        ds_hi = DatasetConfig(variables=["Z500"], history_steps=2, resolution="240x121")
+        val_hi = validate_and_infer(ir, ds_hi)
+        self.assertTrue(val_hi.valid, val_hi.errors)
+        self.assertEqual(val_hi.subgraph_node_shapes["cnn_tok_enc"]["g2t"]["out"].dims, [1, 61 * 120, 64])
+        self.assertEqual(val_hi.subgraph_node_shapes["tok_cnn_dec"]["t2g"]["out"].dims, [1, 61, 120, 64])
+        self.assertTrue(any(w.code == "VIT_TOKEN_EXPLOSION" for w in val_hi.warnings))
+
+        if server.TORCH_AVAILABLE:
+            import torch
+            from weather_toy.graph.compiler import compile_model
+
+            model = compile_model(ir, ds)
+            c_total = ds.history_steps * len(ds.variables) + len(ds.resolved_static_features()) + len(ds.resolved_forcing_features())
+            # Count exact input channels from WeatherInput inferred shape
+            c_in = val.macro_node_shapes["in"]["x"].dims[-1]
+            self.assertGreaterEqual(c_in, c_total)
+            x = torch.randn(2, 32, 64, c_in)
+            base = torch.randn(2, 32, 64, 1)
+            y = model(x, base)
+            self.assertEqual(tuple(y.shape), (2, 32, 64, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -190,6 +190,56 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     allowInSubgraph: true,
     description: 'トークン列を元の解像度格子 [B, Lat, Lon, D] に復元します（パディング分を自動クロップ）。',
   },
+  GridToTokens: {
+    op: 'GridToTokens',
+    category: '空間変換',
+    shortLabel: 'Grid→Tokens',
+    domain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { pos_embed: 'sin2d' },
+    paramFields: [
+      {
+        key: 'pos_embed',
+        label: '位置エンコーディング',
+        type: 'select',
+        options: [
+          { value: 'sin2d', label: 'sin2d（固定2D）' },
+          { value: 'learned', label: 'learned（学習）' },
+          { value: 'none', label: 'なし（純粋Reshape）' },
+        ],
+      },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'パッチ分割なしで格子 [B, H, W, D] をトークン列 [B, H×W, D] へ Reshape 変換します。',
+  },
+  TokensToGrid: {
+    op: 'TokensToGrid',
+    category: '空間変換',
+    shortLabel: 'Tokens→Grid',
+    domain: 'Tokens',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { scale_div: 'auto' },
+    paramFields: [
+      {
+        key: 'scale_div',
+        label: '復元解像度 (÷倍率)',
+        type: 'select',
+        options: [
+          { value: 'auto', label: '自動一致（推奨）' },
+          { value: 1, label: '÷1（フル解像度）' },
+          { value: 2, label: '÷2（Downsample 1段後）' },
+          { value: 4, label: '÷4（Downsample 2段後）' },
+          { value: 8, label: '÷8（Downsample 3段後）' },
+        ],
+      },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'トークン列 [B, H×W, D] を 2D 格子 [B, H, W, D] へ純粋 Reshape 復元します。',
+  },
   GridDownsample: {
     op: 'GridDownsample',
     category: '空間変換',
@@ -261,6 +311,19 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     allowInSubgraph: true,
     description: 'チャネルをグループ分けして正規化します。',
   },
+  Dropout: {
+    op: 'Dropout',
+    category: '正規化',
+    shortLabel: 'Dropout',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { p: 0.1 },
+    paramFields: [{ key: 'p', label: 'ドロップ率 p', type: 'number', min: 0, max: 0.5, step: 0.05 }],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '学習時の過学習を抑える正則化（全ドメイン共通）。',
+  },
   MultiHeadSelfAttention: {
     op: 'MultiHeadSelfAttention',
     category: '空間ミキサー',
@@ -284,7 +347,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     domain: 'Grid',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
-    defaultParams: { kernel_size: 3, out_dim: 128, pad_mode: 'spherical' },
+    defaultParams: { kernel_size: 3, out_dim: 128, pad_mode: 'spherical', dilation: 1, depthwise: false },
     paramFields: [
       {
         key: 'pad_mode',
@@ -303,13 +366,24 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
         options: [
           { value: 3, label: '3×3' },
           { value: 5, label: '5×5' },
+          { value: 7, label: '7×7（ConvNeXt向け）' },
         ],
       },
-      { key: 'out_dim', label: '出力チャネル D', type: 'number', min: 16, max: 512, step: 16 },
+      {
+        key: 'dilation',
+        label: 'Dilation（受容野拡大）',
+        type: 'select',
+        options: [
+          { value: 1, label: '1（標準）' },
+          { value: 2, label: '2（広域）' },
+        ],
+      },
+      { key: 'depthwise', label: 'Depthwise Conv（チャネル独立）', type: 'boolean' },
+      { key: 'out_dim', label: '出力チャネル D（Depthwise時は入力と同値）', type: 'number', min: 16, max: 512, step: 16 },
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: '球面境界条件に対応した 2D 畳み込み層。',
+    description: '球面境界条件に対応した 2D 畳み込み層（Depthwise / 7×7 / Dilation 対応）。',
   },
   SpectralConv2d: {
     op: 'SpectralConv2d',
@@ -327,6 +401,31 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     allowInMacro: false,
     allowInSubgraph: true,
     description: '2D FFT 空間で全地球の波数成分を混合（AFNO/FNO 系）。',
+  },
+  Activation: {
+    op: 'Activation',
+    category: 'チャネル変換',
+    shortLabel: 'Activation',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { act: 'gelu' },
+    paramFields: [
+      {
+        key: 'act',
+        label: '活性化関数',
+        type: 'select',
+        options: [
+          { value: 'gelu', label: 'GELU' },
+          { value: 'silu', label: 'SiLU' },
+          { value: 'relu', label: 'ReLU' },
+          { value: 'tanh', label: 'Tanh' },
+        ],
+      },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '単体の活性化関数（Conv→Norm→Act→Conv の ResNet ブロック構築等に利用）。',
   },
   MLP: {
     op: 'MLP',
@@ -431,10 +530,25 @@ export function formatParamSummary(op: string, params: Record<string, string | n
       return `${params.patch_size ?? 2}×${params.patch_size ?? 2} · D=${params.embed_dim ?? 128} · ${params.pos_embed ?? 'sin2d'}`;
     case 'Unpatchify':
       return `${params.patch_size ?? 2}×${params.patch_size ?? 2} → D=${params.out_dim ?? 64}`;
+    case 'GridToTokens':
+      return `Reshape · pos=${params.pos_embed ?? 'sin2d'}`;
+    case 'TokensToGrid':
+      return params.scale_div && params.scale_div !== 'auto' ? `Reshape · ÷${params.scale_div}` : 'Reshape · auto';
+    case 'Activation':
+      return String(params.act ?? 'gelu').toUpperCase();
+    case 'Dropout':
+      return `p=${params.p ?? 0.1}`;
     case 'MultiHeadSelfAttention':
       return `heads=${params.heads ?? 4} · drop=${params.dropout ?? 0}`;
-    case 'CircularConv2d':
-      return `k=${params.kernel_size ?? 3} · D=${params.out_dim ?? 128} · ${params.pad_mode ?? 'spherical'}`;
+    case 'CircularConv2d': {
+      const k = params.kernel_size ?? 3;
+      const dil = Number(params.dilation ?? 1);
+      const dw = Boolean(params.depthwise);
+      const parts = [`k=${k}${dil > 1 ? ` (d=${dil})` : ''}`];
+      parts.push(dw ? 'DW' : `D=${params.out_dim ?? 128}`);
+      parts.push(String(params.pad_mode ?? 'spherical'));
+      return parts.join(' · ');
+    }
     case 'SpectralConv2d':
       return `modes=${params.modes_lat ?? 12}×${params.modes_lon ?? 20}`;
     case 'MLP':

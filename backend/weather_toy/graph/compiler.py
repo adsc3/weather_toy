@@ -12,6 +12,7 @@ from .ops import (
     CircularConv2d,
     ForecastHead,
     GridDownsample,
+    GridToTokens,
     GridUpsample,
     GroupNormCL,
     LayerScaleAdd,
@@ -20,6 +21,7 @@ from .ops import (
     PatchEmbed,
     RMSNorm,
     SpectralConv2d,
+    TokensToGrid,
     Unpatchify,
 )
 from .schema import (
@@ -51,18 +53,22 @@ def _build_primitive_module(
     lat_size: int = LAT_SIZE,
     lon_size: int = LON_SIZE,
     tendency_scale: list[float] | None = None,
+    in_shape: TensorShapeInfo | None = None,
+    out_shape: TensorShapeInfo | None = None,
 ) -> nn.Module | None:
     op = node.op
     p = node.params
     if op in ("WeatherInput", "Input", "Output", "Add", "Concat"):
         return None
     if op == "PatchEmbed":
+        in_h = in_shape.dims[1] if (in_shape is not None and in_shape.domain == "Grid") else lat_size
+        in_w = in_shape.dims[2] if (in_shape is not None and in_shape.domain == "Grid") else lon_size
         return PatchEmbed(
             in_dim=in_dim,
             embed_dim=int(p.get("embed_dim", 128)),
             patch_size=int(p.get("patch_size", 2)),
-            lat=lat_size,
-            lon=lon_size,
+            lat=in_h,
+            lon=in_w,
             pos_embed=str(p.get("pos_embed", "sin2d")),
         )
     if op == "Unpatchify":
@@ -73,6 +79,19 @@ def _build_primitive_module(
             lat=lat_size,
             lon=lon_size,
         )
+    if op == "GridToTokens":
+        in_h = in_shape.dims[1] if (in_shape is not None and in_shape.domain == "Grid") else lat_size
+        in_w = in_shape.dims[2] if (in_shape is not None and in_shape.domain == "Grid") else lon_size
+        return GridToTokens(
+            dim=in_dim,
+            lat=in_h,
+            lon=in_w,
+            pos_embed=str(p.get("pos_embed", "sin2d")),
+        )
+    if op == "TokensToGrid":
+        out_h = out_shape.dims[1] if (out_shape is not None and out_shape.domain == "Grid") else lat_size
+        out_w = out_shape.dims[2] if (out_shape is not None and out_shape.domain == "Grid") else lon_size
+        return TokensToGrid(lat=out_h, lon=out_w)
     if op == "GridDownsample":
         return GridDownsample(in_dim, int(p.get("out_dim", in_dim)), scale=int(p.get("scale", 2)))
     if op == "GridUpsample":
@@ -89,6 +108,17 @@ def _build_primitive_module(
         return RMSNorm(in_dim, eps=float(p.get("eps", 1e-6)))
     if op == "GroupNorm":
         return GroupNormCL(in_dim, groups=int(p.get("groups", 8)))
+    if op == "Activation":
+        act = str(p.get("act", "gelu")).lower()
+        if act == "silu":
+            return nn.SiLU()
+        if act == "relu":
+            return nn.ReLU()
+        if act == "tanh":
+            return nn.Tanh()
+        return nn.GELU()
+    if op == "Dropout":
+        return nn.Dropout(p=max(0.0, min(0.8, float(p.get("p", 0.1)))))
     if op == "MultiHeadSelfAttention":
         return MultiHeadSelfAttention(
             in_dim, heads=int(p.get("heads", 4)), dropout=float(p.get("dropout", 0.0))
@@ -99,6 +129,8 @@ def _build_primitive_module(
             int(p.get("out_dim", in_dim)),
             kernel_size=int(p.get("kernel_size", 3)),
             pad_mode=str(p.get("pad_mode", "spherical")),
+            dilation=int(p.get("dilation", 1)),
+            depthwise=bool(p.get("depthwise", False)),
         )
     if op == "SpectralConv2d":
         return SpectralConv2d(
@@ -153,15 +185,24 @@ class CompiledSubgraph(nn.Module):
         for node in order:
             preds = self.incoming.get(node.id, [])
             in_dim = 1
+            in_sh: TensorShapeInfo | None = None
             if preds:
                 src_id, src_h, _ = preds[0]
                 sh = node_shapes.get(src_id, {}).get(src_h) or node_shapes.get(src_id, {}).get("out")
                 if sh is not None:
+                    in_sh = sh
                     in_dim = sh.dims[-1]
             out_sh = node_shapes.get(node.id, {}).get("out")
             out_dim = out_sh.dims[-1] if out_sh is not None else in_dim
             mod = _build_primitive_module(
-                node, in_dim, out_dim, c_prog, lat_size=lat_size, lon_size=lon_size
+                node,
+                in_dim,
+                out_dim,
+                c_prog,
+                lat_size=lat_size,
+                lon_size=lon_size,
+                in_shape=in_sh,
+                out_shape=out_sh,
             )
             if mod is not None:
                 self.ops[node.id] = mod
@@ -240,6 +281,7 @@ class CompiledWeatherModel(nn.Module):
         for node in order:
             preds = self.incoming.get(node.id, [])
             in_dim = self.c_prog
+            in_sh: TensorShapeInfo | None = None
             if preds:
                 primary_pred = (
                     next((p for p in preds if p[2] in ("delta", "in")), preds[0])
@@ -249,6 +291,7 @@ class CompiledWeatherModel(nn.Module):
                 s_id, s_h, _ = primary_pred
                 sh = val.macro_node_shapes.get(s_id, {}).get(s_h) or val.macro_node_shapes.get(s_id, {}).get("out")
                 if sh is not None:
+                    in_sh = sh
                     in_dim = sh.dims[-1]
 
             if node.op == "Subgraph":
@@ -301,6 +344,8 @@ class CompiledWeatherModel(nn.Module):
                     lat_size=self.lat_size,
                     lon_size=self.lon_size,
                     tendency_scale=tendency_scale,
+                    in_shape=in_sh,
+                    out_shape=out_sh,
                 )
                 if mod is not None:
                     self.modules_map[node.id] = mod

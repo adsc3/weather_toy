@@ -491,6 +491,50 @@ def _infer_single_op(
         flops = 2 * n_tok * d_in * (ps * ps * out_dim)
         return {"out": _format_shape("Grid", [1, lat_size, lon_size, out_dim])}, params, flops, errs
 
+    if op == "GridToTokens":
+        if inp.domain != "Grid":
+            errs.append(f"[{scope}:{node.id}] GridToTokens は Grid 入力が必要です（現在: {inp.domain}）。")
+            return {}, 0, 0, errs
+        h, w = inp.dims[1], inp.dims[2]
+        n_tok = h * w
+        pe = str(p.get("pos_embed", "sin2d"))
+        params = n_tok * d_in if pe == "learned" else 0
+        flops = n_tok * d_in if pe != "none" else 0
+        return {"out": _format_shape("Tokens", [1, n_tok, d_in])}, params, flops, errs
+
+    if op == "TokensToGrid":
+        if inp.domain != "Tokens":
+            errs.append(f"[{scope}:{node.id}] TokensToGrid は Tokens 入力が必要です（現在: {inp.domain}）。")
+            return {}, 0, 0, errs
+        n_tok = inp.dims[1]
+        raw_div = p.get("scale_div", "auto")
+        target_hw: tuple[int, int] | None = None
+        if str(raw_div) == "auto":
+            for s in (1, 2, 4, 8, 16):
+                th = math.ceil(lat_size / s)
+                tw = math.ceil(lon_size / s)
+                if th * tw == n_tok:
+                    target_hw = (th, tw)
+                    break
+        else:
+            s = max(1, int(raw_div))
+            th = math.ceil(lat_size / s)
+            tw = math.ceil(lon_size / s)
+            if th * tw == n_tok:
+                target_hw = (th, tw)
+            else:
+                errs.append(
+                    f"[{scope}:{node.id}] トークン数 {n_tok} は scale_div={s} の格子 {th}×{tw} ({th * tw}) と不一致です。"
+                )
+                return {}, 0, 0, errs
+        if target_hw is None:
+            valid_counts = [f"÷{s}={math.ceil(lat_size / s) * math.ceil(lon_size / s)}" for s in (1, 2, 4, 8)]
+            errs.append(
+                f"[{scope}:{node.id}] トークン数 {n_tok} に対応する格子サイズを自動特定できません（候補: {', '.join(valid_counts)}）。"
+            )
+            return {}, 0, 0, errs
+        return {"out": _format_shape("Grid", [1, target_hw[0], target_hw[1], d_in])}, 0, 0, errs
+
     if op == "GridDownsample":
         if inp.domain != "Grid":
             errs.append(f"[{scope}:{node.id}] GridDownsample は Grid 入力が必要です。")
@@ -532,6 +576,13 @@ def _infer_single_op(
         flops = 4 * _spatial_size(inp) * d_in
         return {"out": inp}, params, flops, errs
 
+    if op == "Activation":
+        flops = _spatial_size(inp) * d_in
+        return {"out": inp}, 0, flops, errs
+
+    if op == "Dropout":
+        return {"out": inp}, 0, 0, errs
+
     if op == "MultiHeadSelfAttention":
         if inp.domain != "Tokens":
             errs.append(
@@ -556,10 +607,15 @@ def _infer_single_op(
             )
             return {}, 0, 0, errs
         k = max(1, int(p.get("kernel_size", 3)))
-        out_dim = int(p.get("out_dim", d_in))
+        depthwise = bool(p.get("depthwise", False))
+        out_dim = d_in if depthwise else int(p.get("out_dim", d_in))
         h, w = inp.dims[1], inp.dims[2]
-        params = k * k * d_in * out_dim + out_dim
-        flops = 2 * h * w * k * k * d_in * out_dim
+        if depthwise:
+            params = k * k * d_in + d_in
+            flops = 2 * h * w * k * k * d_in
+        else:
+            params = k * k * d_in * out_dim + out_dim
+            flops = 2 * h * w * k * k * d_in * out_dim
         return {"out": _format_shape("Grid", [1, h, w, out_dim])}, params, flops, errs
 
     if op == "SpectralConv2d":
@@ -981,6 +1037,25 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
                         )
                     )
                     vit_warn_emitted = True
+        elif n.op == "GridToTokens":
+            out_sh = shapes_map.get("out")
+            n_tok = out_sh.dims[1] if (out_sh is not None and out_sh.domain == "Tokens") else (lat_size * lon_size)
+            if not vit_warn_emitted and n_tok > 2048:
+                warnings.append(
+                    DiagnosticHint(
+                        severity="warn",
+                        code="VIT_TOKEN_EXPLOSION",
+                        title=f"GridToTokens のトークン数が過大です ({n_tok:,} tokens)",
+                        message=(
+                            f"GridToTokens が {n_tok:,} tokens を出力しています。"
+                            f"後段に MultiHeadSelfAttention がある場合は O(N²) の計算量・VRAM が急増するため、"
+                            f"手前に GridDownsample を挟むことを推奨します。"
+                        ),
+                        scope=sc,
+                        node_id=n.id,
+                    )
+                )
+                vit_warn_emitted = True
         elif n.op == "GridDownsample":
             scale = max(2, int(n.params.get("scale", 2)))
             if (lat_size % scale != 0) or (lon_size % scale != 0):
