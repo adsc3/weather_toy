@@ -431,6 +431,49 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
             y = model(x, base)
             self.assertEqual(tuple(y.shape), (2, 32, 64, 1))
 
+    def test_vram_estimation_reflects_attention_quadratic_memory(self) -> None:
+        """Patch-free 2048-token ViT (64x32 GridToTokens + 4x MHSA) must show realistic high VRAM and warnings."""
+        ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+        unet_ir = ModelIR.model_validate(json.loads((PRESETS_DIR / "tiny_unet.json").read_text(encoding="utf-8")))
+        vit_ir = ModelIR.model_validate(json.loads((PRESETS_DIR / "tiny_vit.json").read_text(encoding="utf-8")))
+        val_unet = validate_and_infer(unet_ir, ds)
+        val_vit = validate_and_infer(vit_ir, ds)
+
+        # Build a patch-free 2048-token ViT on 64x32 (exact scenario that OOMs a 15GB T4)
+        vit_nopatch = ModelIR(
+            name="vit-nopatch-2048",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="proj", op="Linear", params={"out_dim": 128}),
+                    NodeSpec(id="g2t", op="GridToTokens", params={"pos_embed": "sin2d"}),
+                    NodeSpec(id="proc", op="RepeatBlock", params={"ref": "vit_block", "repeat": 4}),
+                    NodeSpec(id="t2g", op="TokensToGrid", params={"scale_div": "auto"}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "residual_diff_norm"}),
+                ],
+                edges=[
+                    EdgeSpec(id="e1", source="in", source_handle="x", target="proj", target_handle="in"),
+                    EdgeSpec(id="e2", source="proj", source_handle="out", target="g2t", target_handle="in"),
+                    EdgeSpec(id="e3", source="g2t", source_handle="out", target="proc", target_handle="in"),
+                    EdgeSpec(id="e4", source="proc", source_handle="out", target="t2g", target_handle="in"),
+                    EdgeSpec(id="e5", source="t2g", source_handle="out", target="head", target_handle="delta"),
+                    EdgeSpec(id="e6", source="in", source_handle="prog_last", target="head", target_handle="base"),
+                ],
+            ),
+            subgraphs={"vit_block": vit_ir.subgraphs["vit_block"]},
+        )
+        val_2048 = validate_and_infer(vit_nopatch, ds)
+        self.assertTrue(val_2048.valid, val_2048.errors)
+        # Must warn on exact 2048 tokens AND high VRAM risk
+        codes = {w.code for w in val_2048.warnings}
+        self.assertIn("VIT_TOKEN_EXPLOSION", codes)
+        self.assertIn("HIGH_VRAM_RISK", codes)
+        # Realistic ordering: UNet < 512-tok ViT << 2048-tok patch-free ViT (~15-17 GB at B=32)
+        self.assertLess(val_unet.estimated_vram_gb, 2.0)
+        self.assertGreater(val_vit.estimated_vram_gb, 1.0)
+        self.assertGreater(val_2048.estimated_vram_gb, 12.0)
+        self.assertGreater(val_2048.estimated_vram_gb, val_vit.estimated_vram_gb * 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

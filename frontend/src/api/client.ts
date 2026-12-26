@@ -301,7 +301,7 @@ export async function fetchDemoDataRemote(dataset: DatasetConfig): Promise<{ pat
 }
 
 export interface TrainStreamEvent {
-  type: 'start' | 'epoch' | 'status' | 'done' | 'error';
+  type: 'start' | 'progress' | 'epoch' | 'status' | 'done' | 'error';
   mode?: 'real-pytorch' | 'sim';
   run_id?: string;
   device?: string;
@@ -313,6 +313,11 @@ export interface TrainStreamEvent {
   samples_per_sec?: number;
   epoch?: number;
   total_epochs?: number;
+  batch?: number;
+  total_batches?: number;
+  phase?: 'init' | 'train' | 'val' | 'quick_eval' | 'full_eval' | 'epoch_done' | 'done' | 'error' | string;
+  batch_loss?: number;
+  elapsed_sec?: number;
   rollout_steps?: number;
   progress?: number;
   stage?: string;
@@ -326,6 +331,8 @@ export interface TrainStreamEvent {
   acc_72h?: number;
   duration_sec?: number;
   message?: string;
+  level?: 'info' | 'warn' | 'error';
+  oom_notice?: string;
   metrics?: LeadMetrics;
   verification?: VerificationReport;
   profile?: {
@@ -352,8 +359,14 @@ export interface ActiveTrainingSnapshot {
   current_lr?: number | null;
   epoch: number;
   total_epochs: number;
+  batch?: number;
+  total_batches?: number;
+  phase?: string;
+  batch_loss?: number | null;
   stage: string;
   status_message: string;
+  status_level?: 'info' | 'warn' | 'error';
+  oom_notice?: string;
   stop_requested: boolean;
   done: boolean;
   loss_history: Array<{

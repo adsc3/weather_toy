@@ -956,12 +956,14 @@ def create_app() -> FastAPI:
 
             async def real_gen():
                 cursor = max(0, after)
+                last_sent = time.monotonic()
                 while True:
                     batch, next_cursor, is_done = job.get_events_since(cursor)
                     cursor = next_cursor
                     terminal = False
                     for ev in batch:
                         yield f"data: {json.dumps(ev)}\n\n"
+                        last_sent = time.monotonic()
                         if ev.get("type") in ("done", "error"):
                             terminal = True
                             break
@@ -973,6 +975,9 @@ def create_app() -> FastAPI:
                         for ev in tail:
                             yield f"data: {json.dumps(ev)}\n\n"
                         break
+                    if time.monotonic() - last_sent >= 15.0:
+                        yield ": keepalive\n\n"
+                        last_sent = time.monotonic()
                     await asyncio.sleep(0.15)
 
             return StreamingResponse(

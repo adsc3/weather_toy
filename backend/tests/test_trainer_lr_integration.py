@@ -451,6 +451,15 @@ class TestTrainerLRIntegration(unittest.TestCase):
             self.assertEqual(real_stream.status_code, 200)
             real_events = _parse_sse_events(real_stream.text)
             self.assertTrue(any(e.get("type") == "done" for e in real_events), f"Events: {real_events}")
+            progress_events = [e for e in real_events if e.get("type") == "progress"]
+            self.assertTrue(
+                any(e.get("phase") == "train" and int(e.get("batch", 0)) >= 1 for e in progress_events),
+                f"Expected train batch progress events, got: {progress_events}",
+            )
+            self.assertTrue(
+                any(e.get("phase") == "val" for e in progress_events),
+                f"Expected val phase progress event, got: {progress_events}",
+            )
 
             runs_list = client.get("/api/verify/runs")
             self.assertEqual(runs_list.status_code, 200)

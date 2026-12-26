@@ -203,18 +203,32 @@ def run_verification(
     if pack.lat_size > 64:
         chunk_sz = 8 if device.type == "cuda" else 4
     else:
-        chunk_sz = 32 if device.type == "cuda" else 16
-    for i0 in range(0, n_cases, chunk_sz):
-        hb = torch.from_numpy(hist_np[i0 : i0 + chunk_sz]).to(device)
-        fb = torch.from_numpy(forc_np[i0 : i0 + chunk_sz]).to(device)
-        amp_ctx = (
-            torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True)
-            if use_amp
-            else nullcontext()
-        )
-        with amp_ctx:
-            pb = model.rollout(hb, static_t, fb)  # [B, K, Lat, Lon, C]
-        pred_norm_chunks.append(pb.float().cpu().numpy())
+        chunk_sz = 16 if device.type == "cuda" else 16
+    i0 = 0
+    while i0 < n_cases:
+        cur_sz = min(chunk_sz, n_cases - i0)
+        try:
+            hb = torch.from_numpy(hist_np[i0 : i0 + cur_sz]).to(device)
+            fb = torch.from_numpy(forc_np[i0 : i0 + cur_sz]).to(device)
+            amp_ctx = (
+                torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True)
+                if use_amp
+                else nullcontext()
+            )
+            with amp_ctx:
+                pb = model.rollout(hb, static_t, fb)  # [B, K, Lat, Lon, C]
+            pred_norm_chunks.append(pb.float().cpu().numpy())
+            i0 += cur_sz
+        except RuntimeError as exc:
+            is_oom = (
+                (hasattr(torch.cuda, "OutOfMemoryError") and isinstance(exc, torch.cuda.OutOfMemoryError))
+                or "out of memory" in str(exc).lower()
+            )
+            if not is_oom or chunk_sz <= 1:
+                raise
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            chunk_sz = max(1, chunk_sz // 2)
 
     pred_norm = np.concatenate(pred_norm_chunks, axis=0)
     # Denormalize back to physical units

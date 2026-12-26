@@ -191,6 +191,18 @@ export function TrainForecastLab({
   const [lastCompletedRealRunId, setLastCompletedRealRunId] = useState<string | null>(null);
   const [runModeLabel, setRunModeLabel] = useState<string>('sim');
   const [statusMessage, setStatusMessage] = useState<string>('');
+  const [statusLevel, setStatusLevel] = useState<'info' | 'warn' | 'error'>('info');
+  const [errorMessage, setErrorMessage] = useState<string>('');
+  const [oomNotice, setOomNotice] = useState<string>('');
+  const [liveProgress, setLiveProgress] = useState<{
+    epoch: number;
+    batch: number;
+    totalBatches: number;
+    phase: string;
+    batchLoss?: number;
+    elapsedSec?: number;
+    progressFrac: number;
+  } | null>(null);
   const [epoch, setEpoch] = useState(0);
   const [stage, setStage] = useState('待機中');
   const [lossHistory, setLossHistory] = useState<LossPoint[]>([]);
@@ -211,11 +223,17 @@ export function TrainForecastLab({
   useEffect(() => {
     if (!onTrainingBadgeChange) return;
     if (isRunning) {
-      onTrainingBadgeChange(`学習中 ${epoch}/${displayTotalEpochs}`);
+      if (liveProgress && liveProgress.phase === 'train' && liveProgress.totalBatches > 0) {
+        onTrainingBadgeChange(
+          `学習中 E${liveProgress.epoch}/${displayTotalEpochs} (${liveProgress.batch}/${liveProgress.totalBatches})`
+        );
+      } else {
+        onTrainingBadgeChange(`学習中 ${epoch}/${displayTotalEpochs}`);
+      }
     } else {
       onTrainingBadgeChange(null);
     }
-  }, [isRunning, epoch, displayTotalEpochs, onTrainingBadgeChange]);
+  }, [isRunning, epoch, displayTotalEpochs, liveProgress, onTrainingBadgeChange]);
 
   const initialCalc = useMemo(
     () => buildLocalMetrics(validation, dataset, trainCfg, 1.0),
@@ -295,21 +313,67 @@ export function TrainForecastLab({
   const attachToStream = useCallback(
     (runId: string, mode: string, after = 0, onFallbackSim?: () => void) => {
       cleanupRef.current?.();
+      let streamTotalEpochs = 1;
       const stop = subscribeTrainingSSE(
         runId,
         (ev) => {
           if (ev.type === 'start' && ev.total_epochs) {
+            streamTotalEpochs = ev.total_epochs;
             setActiveTotalEpochs(ev.total_epochs);
+            setErrorMessage('');
+            setStatusLevel('info');
             if (ev.device) setStage(`モデル初期化 (${ev.device})`);
             setPerfSummary({
               data_residency: ev.data_residency,
               amp_mode: ev.amp_mode,
               gpu_name: ev.gpu_name,
             });
+          } else if (ev.type === 'progress') {
+            if (ev.total_epochs) {
+              streamTotalEpochs = ev.total_epochs;
+              setActiveTotalEpochs(ev.total_epochs);
+            }
+            if (ev.stage) setStage(ev.stage);
+            const curEp = ev.epoch ?? 1;
+            const totEp = ev.total_epochs ?? streamTotalEpochs;
+            const frac =
+              ev.progress !== undefined
+                ? ev.progress
+                : ((Math.max(0, curEp - 1) +
+                    (ev.total_batches ? Math.min(1, (ev.batch ?? 0) / Math.max(1, ev.total_batches)) : 0)) /
+                    Math.max(1, totEp));
+            setLiveProgress({
+              epoch: curEp,
+              batch: ev.batch ?? 0,
+              totalBatches: ev.total_batches ?? 0,
+              phase: ev.phase ?? 'train',
+              batchLoss: ev.batch_loss,
+              elapsedSec: ev.elapsed_sec,
+              progressFrac: frac,
+            });
+            if (ev.effective_batch_size !== undefined || ev.samples_per_sec !== undefined || ev.lr !== undefined) {
+              setPerfSummary((prev) => ({
+                ...prev,
+                effective_batch_size: ev.effective_batch_size ?? prev?.effective_batch_size,
+                samples_per_sec: ev.samples_per_sec ?? prev?.samples_per_sec,
+                current_lr: ev.lr ?? prev?.current_lr,
+              }));
+            }
           } else if (ev.type === 'epoch' && ev.epoch && ev.metrics) {
             setEpoch(ev.epoch);
-            if (ev.total_epochs) setActiveTotalEpochs(ev.total_epochs);
+            const totEp = ev.total_epochs ?? streamTotalEpochs;
+            if (ev.total_epochs) {
+              streamTotalEpochs = ev.total_epochs;
+              setActiveTotalEpochs(ev.total_epochs);
+            }
             if (ev.stage) setStage(ev.stage);
+            setLiveProgress({
+              epoch: ev.epoch,
+              batch: 0,
+              totalBatches: 0,
+              phase: 'epoch_done',
+              progressFrac: Math.min(1, ev.epoch / Math.max(1, totEp)),
+            });
             setMetrics(ev.metrics);
             if (ev.data_residency || ev.amp_mode || ev.epoch_sec !== undefined || ev.lr !== undefined) {
               setPerfSummary((prev) => ({
@@ -348,6 +412,14 @@ export function TrainForecastLab({
             });
           } else if (ev.type === 'status' && ev.message) {
             setStatusMessage(ev.message);
+            setStatusLevel(ev.level ?? 'info');
+            if (ev.oom_notice) setOomNotice(ev.oom_notice);
+            if (ev.effective_batch_size !== undefined) {
+              setPerfSummary((prev) => ({
+                ...prev,
+                effective_batch_size: ev.effective_batch_size,
+              }));
+            }
           } else if (ev.type === 'done') {
             if (ev.metrics) setMetrics(ev.metrics);
             if (ev.data_residency || ev.amp_mode || ev.gpu_name) {
@@ -359,6 +431,10 @@ export function TrainForecastLab({
               }));
             }
             setIsRunning(false);
+            setLiveProgress(null);
+            setErrorMessage('');
+            setStatusLevel('info');
+            setStage('完了');
             setStatusMessage(
               ev.mode === 'real-pytorch'
                 ? `学習・フル検証完了 (${ev.duration_sec ?? ''}s) — Run '${ev.run_id}' を保存しました。`
@@ -370,7 +446,11 @@ export function TrainForecastLab({
             }
           } else if (ev.type === 'error') {
             setIsRunning(false);
-            setStatusMessage(`エラー: ${ev.message ?? '学習に失敗しました'}`);
+            setLiveProgress(null);
+            setStage('エラー停止');
+            setStatusLevel('error');
+            setErrorMessage(ev.message ?? '学習に失敗しました');
+            setStatusMessage('');
           }
         },
         () => {
@@ -378,6 +458,9 @@ export function TrainForecastLab({
             onFallbackSim();
           } else {
             setIsRunning(false);
+            setLiveProgress(null);
+            setStage('接続中断');
+            setStatusLevel('warn');
             setStatusMessage('SSE 接続が中断されました（学習はバックエンドで継続中の可能性があります。再読み込みで再接続できます）。');
           }
         },
@@ -396,6 +479,25 @@ export function TrainForecastLab({
       setEpoch(snap.epoch);
       setActiveTotalEpochs(snap.total_epochs);
       setStage(snap.stage || `学習実行中 (${snap.device || 'cpu'})`);
+      setErrorMessage('');
+      setStatusLevel(snap.status_level ?? 'info');
+      setOomNotice(snap.oom_notice ?? '');
+      if (snap.phase && snap.phase !== 'init') {
+        const curEp = Math.max(1, snap.epoch || 1);
+        const totB = snap.total_batches ?? 0;
+        const b = snap.batch ?? 0;
+        const frac =
+          (Math.max(0, curEp - 1) + (totB > 0 ? Math.min(1, b / totB) * 0.9 : 0)) /
+          Math.max(1, snap.total_epochs);
+        setLiveProgress({
+          epoch: curEp,
+          batch: b,
+          totalBatches: totB,
+          phase: snap.phase,
+          batchLoss: snap.batch_loss ?? undefined,
+          progressFrac: frac,
+        });
+      }
       if (snap.data_residency || snap.amp_mode || snap.gpu_name || snap.epoch_sec !== undefined || snap.current_lr != null) {
         setPerfSummary({
           data_residency: snap.data_residency,
@@ -459,6 +561,10 @@ export function TrainForecastLab({
     setEpoch(0);
     setActiveTotalEpochs(trainCfg.epochs);
     setStatusMessage('');
+    setStatusLevel('info');
+    setErrorMessage('');
+    setOomNotice('');
+    setLiveProgress(null);
 
     const reqMode = canRealTrain ? 'real' : 'sim';
     const started = await startTrainingRemote(ir, dataset, trainCfg, canRealTrain ? activePackId : null, reqMode);
@@ -475,7 +581,9 @@ export function TrainForecastLab({
         }
       }
       setIsRunning(false);
-      setStatusMessage(`エラー: ${started.error}`);
+      setStage('開始エラー');
+      setStatusLevel('error');
+      setErrorMessage(started.error);
       return;
     }
 
@@ -488,10 +596,12 @@ export function TrainForecastLab({
   const handleStop = async () => {
     if (activeRunId && runModeLabel === 'real-pytorch') {
       await stopTrainingRemote(activeRunId);
-      setStatusMessage('停止要求を送信しました（現エポック完了後に検証・保存します）...');
+      setStatusLevel('warn');
+      setStatusMessage('停止要求を送信しました（現在のバッチ完了後に停止処理へ移行します）...');
     } else {
       cleanupRef.current?.();
       setIsRunning(false);
+      setLiveProgress(null);
     }
   };
 
@@ -524,6 +634,7 @@ export function TrainForecastLab({
   const vitPatchDiag = validation.warnings.find(
     (d) => d.code === 'VIT_TOKEN_EXPLOSION' || d.code === 'VIT_PATCH_RECOMMEND',
   );
+  const highVramDiag = validation.warnings.find((d) => d.code === 'HIGH_VRAM_RISK');
   const totalInCh =
     activeVars.length * dataset.history_steps +
     countStaticChannels(dataset) +
@@ -1298,21 +1409,30 @@ export function TrainForecastLab({
               <div className="diag-card warn" style={{ padding: '7px 9px', gap: 6 }}>
                 <strong style={{ fontSize: 11 }}>
                   {vitPatchDiag.code === 'VIT_TOKEN_EXPLOSION'
-                    ? `⚠️ ViT トークン過多 (${activeRes.shortLabel})`
+                    ? `⚠️ トークン過多 (${activeRes.shortLabel})`
                     : `💡 ViT パッチサイズ推奨 (${activeRes.shortLabel})`}
                 </strong>
                 <p style={{ fontSize: 10.5, margin: 0 }}>{vitPatchDiag.message}</p>
-                {onChangeIR && (
-                  <button
-                    id="btn-train-apply-rec-patch"
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    style={{ alignSelf: 'flex-start', marginTop: 2 }}
-                    onClick={() => onChangeIR(applyRecommendedPatchSize(ir, activeRes.recommendedPatchSize))}
-                  >
-                    推奨 patch_size ({activeRes.recommendedPatchSize}×{activeRes.recommendedPatchSize}) を適用
-                  </button>
-                )}
+                {onChangeIR &&
+                  (ir.macro_graph.nodes.some((n) => n.op === 'PatchEmbed') ||
+                    Object.values(ir.subgraphs).some((sg) => sg.nodes.some((n) => n.op === 'PatchEmbed'))) && (
+                    <button
+                      id="btn-train-apply-rec-patch"
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ alignSelf: 'flex-start', marginTop: 2 }}
+                      onClick={() => onChangeIR(applyRecommendedPatchSize(ir, activeRes.recommendedPatchSize))}
+                    >
+                      推奨 patch_size ({activeRes.recommendedPatchSize}×{activeRes.recommendedPatchSize}) を適用
+                    </button>
+                  )}
+              </div>
+            )}
+
+            {highVramDiag && (
+              <div className="diag-card warn" style={{ padding: '7px 9px', gap: 4 }}>
+                <strong style={{ fontSize: 11 }}>⚠️ {highVramDiag.title}</strong>
+                <p style={{ fontSize: 10.5, margin: 0 }}>{highVramDiag.message}</p>
               </div>
             )}
 
@@ -1395,9 +1515,34 @@ export function TrainForecastLab({
                   <span className="sev-badge sev-info" style={{ marginLeft: 6 }}>DEMO</span>
                 )}
               </h2>
-              <span className={`sev-badge ${isRunning ? 'sev-info' : 'sev-ok'}`}>
-                {isRunning ? `Epoch ${epoch}/${displayTotalEpochs} · ${stage}` : stage}
-              </span>
+              {(() => {
+                const badgeCls = errorMessage
+                  ? 'sev-error'
+                  : isRunning
+                    ? statusLevel === 'warn'
+                      ? 'sev-warn'
+                      : 'sev-info'
+                    : statusLevel === 'warn'
+                      ? 'sev-warn'
+                      : 'sev-ok';
+                let badgeText = stage;
+                if (errorMessage) {
+                  badgeText = 'エラー停止';
+                } else if (isRunning) {
+                  if (liveProgress && liveProgress.phase === 'train' && liveProgress.totalBatches > 0) {
+                    badgeText = `Epoch ${liveProgress.epoch}/${displayTotalEpochs} · Batch ${liveProgress.batch}/${liveProgress.totalBatches}`;
+                  } else if (liveProgress && liveProgress.phase === 'val') {
+                    badgeText = `Epoch ${liveProgress.epoch}/${displayTotalEpochs} · 検証評価中`;
+                  } else if (liveProgress && liveProgress.phase === 'quick_eval') {
+                    badgeText = `Epoch ${liveProgress.epoch}/${displayTotalEpochs} · 120h検証中`;
+                  } else if (liveProgress && liveProgress.phase === 'full_eval') {
+                    badgeText = 'フル検証実行中';
+                  } else {
+                    badgeText = `Epoch ${epoch}/${displayTotalEpochs} · ${stage}`;
+                  }
+                }
+                return <span className={`sev-badge ${badgeCls}`}>{badgeText}</span>;
+              })()}
             </div>
             <div className="surface-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <div className="kpi-row" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
@@ -1419,48 +1564,116 @@ export function TrainForecastLab({
                   <div className="kpi-sub">LN: {validation.ln_style.toUpperCase()}</div>
                 </div>
               </div>
-              <div className="progress-track">
-                <div
-                  className="progress-fill"
-                  style={{ width: `${Math.min(100, (epoch / Math.max(1, displayTotalEpochs)) * 100)}%` }}
-                />
-              </div>
-              {perfSummary && (perfSummary.data_residency || perfSummary.amp_mode || perfSummary.epoch_sec !== undefined || perfSummary.current_lr !== undefined) && (() => {
-                const parts: string[] = [];
-                if (perfSummary.data_residency) {
-                  parts.push(
-                    perfSummary.data_residency === 'gpu-resident'
-                      ? 'GPU常駐'
-                      : perfSummary.data_residency === 'pinned-host'
-                        ? 'Pinned転送'
-                        : 'RAM常駐'
-                  );
-                }
-                if (perfSummary.amp_mode) parts.push(perfSummary.amp_mode);
-                if (perfSummary.effective_batch_size) parts.push(`B=${perfSummary.effective_batch_size}`);
-                if (perfSummary.current_lr !== undefined) parts.push(`lr=${formatLRCompact(perfSummary.current_lr)}`);
-                if (perfSummary.epoch_sec !== undefined) {
-                  const sps = perfSummary.samples_per_sec ? ` (${perfSummary.samples_per_sec} samples/s)` : '';
-                  parts.push(`${perfSummary.epoch_sec.toFixed(2)}s/ep${sps}`);
-                }
+              {(() => {
+                const progressPct = liveProgress
+                  ? Math.min(100, Math.max(0, liveProgress.progressFrac * 100))
+                  : Math.min(100, (epoch / Math.max(1, displayTotalEpochs)) * 100);
                 return (
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 10.5,
-                      color: 'var(--ink-secondary)',
-                      background: 'var(--bg-subtle)',
-                      border: '1px solid var(--border)',
-                      borderRadius: 'var(--radius-sm)',
-                      padding: '3px 8px',
-                    }}
-                  >
-                    {parts.join(' · ')}
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${progressPct.toFixed(1)}%`,
+                        ...(errorMessage ? { background: 'var(--crimson)' } : {}),
+                      }}
+                    />
                   </div>
                 );
               })()}
-              {statusMessage && (
-                <div style={{ fontSize: 11, color: 'var(--cobalt)', fontWeight: 500 }}>{statusMessage}</div>
+              {isRunning && liveProgress && (
+                <div
+                  className="mono"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 10.5,
+                    color: 'var(--cobalt)',
+                    fontWeight: 600,
+                  }}
+                >
+                  <span>
+                    {liveProgress.phase === 'train' && liveProgress.totalBatches > 0
+                      ? `Epoch ${liveProgress.epoch}/${displayTotalEpochs} · Batch ${liveProgress.batch}/${liveProgress.totalBatches} (${Math.round((liveProgress.batch / Math.max(1, liveProgress.totalBatches)) * 100)}%)`
+                      : liveProgress.phase === 'val'
+                        ? `Epoch ${liveProgress.epoch}/${displayTotalEpochs} · 検証データ評価中...`
+                        : liveProgress.phase === 'quick_eval'
+                          ? `Epoch ${liveProgress.epoch}/${displayTotalEpochs} · 120h クイック検証中...`
+                          : liveProgress.phase === 'full_eval'
+                            ? 'テストデータでフル検証中...'
+                            : `${stage}`}
+                  </span>
+                  <span>
+                    {liveProgress.batchLoss !== undefined ? `loss=${liveProgress.batchLoss.toFixed(4)}` : ''}
+                    {liveProgress.elapsedSec !== undefined
+                      ? `${liveProgress.batchLoss !== undefined ? ' · ' : ''}${liveProgress.elapsedSec.toFixed(1)}s`
+                      : ''}
+                  </span>
+                </div>
+              )}
+              {perfSummary &&
+                (perfSummary.data_residency ||
+                  perfSummary.amp_mode ||
+                  perfSummary.effective_batch_size !== undefined ||
+                  perfSummary.epoch_sec !== undefined ||
+                  perfSummary.samples_per_sec !== undefined ||
+                  perfSummary.current_lr !== undefined) && (() => {
+                  const parts: string[] = [];
+                  if (perfSummary.data_residency) {
+                    parts.push(
+                      perfSummary.data_residency === 'gpu-resident'
+                        ? 'GPU常駐'
+                        : perfSummary.data_residency === 'pinned-host'
+                          ? 'Pinned転送'
+                          : 'RAM常駐'
+                    );
+                  }
+                  if (perfSummary.amp_mode) parts.push(perfSummary.amp_mode);
+                  if (perfSummary.effective_batch_size) parts.push(`B=${perfSummary.effective_batch_size}`);
+                  if (perfSummary.current_lr !== undefined) parts.push(`lr=${formatLRCompact(perfSummary.current_lr)}`);
+                  if (perfSummary.epoch_sec !== undefined) {
+                    const sps = perfSummary.samples_per_sec ? ` (${perfSummary.samples_per_sec} samples/s)` : '';
+                    parts.push(`${perfSummary.epoch_sec.toFixed(2)}s/ep${sps}`);
+                  } else if (perfSummary.samples_per_sec !== undefined) {
+                    parts.push(`${perfSummary.samples_per_sec} samples/s`);
+                  }
+                  return (
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        color: 'var(--ink-secondary)',
+                        background: 'var(--bg-subtle)',
+                        border: '1px solid var(--border)',
+                        borderRadius: 'var(--radius-sm)',
+                        padding: '3px 8px',
+                      }}
+                    >
+                      {parts.join(' · ')}
+                    </div>
+                  );
+                })()}
+              {errorMessage && (
+                <div className="diag-card error" role="alert" style={{ padding: '8px 10px', gap: 4 }}>
+                  <strong style={{ fontSize: 11.5 }}>学習がエラーで停止しました</strong>
+                  <p style={{ fontSize: 11, margin: 0, wordBreak: 'break-word' }}>{errorMessage}</p>
+                </div>
+              )}
+              {oomNotice && !errorMessage && (
+                <div className="diag-card warn" style={{ padding: '7px 10px', gap: 3 }}>
+                  <strong style={{ fontSize: 11 }}>⚠️ VRAM 不足によるバッチサイズ自動縮小</strong>
+                  <p style={{ fontSize: 10.5, margin: 0 }}>{oomNotice}</p>
+                </div>
+              )}
+              {statusMessage && !errorMessage && (
+                statusLevel === 'warn' ? (
+                  <div className="diag-card warn" style={{ padding: '6px 9px' }}>
+                    <p style={{ fontSize: 11, margin: 0 }}>{statusMessage}</p>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: 'var(--cobalt)', fontWeight: 500 }}>{statusMessage}</div>
+                )
               )}
             </div>
           </div>

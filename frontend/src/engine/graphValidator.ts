@@ -368,6 +368,50 @@ function inferOp(
   }
 }
 
+function estimateOpActBytes(
+  node: NodeSpec,
+  inputs: Record<string, TensorShapeInfo>,
+  outs: Record<string, TensorShapeInfo>
+): number {
+  const op = node.op;
+  if (op === 'Input' || op === 'Output' || op === 'Subgraph' || op === 'RepeatBlock') return 0;
+  const inp = inputs['in'] ?? inputs['a'];
+  const out = outs['out'];
+  const inElems = inp && inp.dims.length > 0 ? spatialSize(inp) * inp.dims[inp.dims.length - 1] : 0;
+  const outElems = out && out.dims.length > 0 ? spatialSize(out) * out.dims[out.dims.length - 1] : 0;
+  const p = node.params;
+
+  if (op === 'MultiHeadSelfAttention' && inp && inp.domain === 'Tokens') {
+    const nTok = inp.dims[1];
+    const d = inp.dims[inp.dims.length - 1];
+    const heads = Math.max(1, Number(p.heads ?? 4));
+    return 12 * nTok * d + 6 * heads * nTok * nTok;
+  }
+  if (op === 'MLP' && inp) {
+    const d = inp.dims[inp.dims.length - 1];
+    const ratio = Number(p.ratio ?? 4);
+    const act = String(p.act ?? 'gelu');
+    const hidden = Math.max(4, Math.round(d * ratio));
+    const spat = spatialSize(inp);
+    const hiddenMult = act === 'swiglu' ? 3 : 2;
+    return (inElems + outElems + spat * hidden * hiddenMult) * 2;
+  }
+  if (op === 'LayerNorm' || op === 'RMSNorm' || op === 'GroupNorm') return 4 * outElems;
+  if (op === 'SpectralConv2d') return 12 * outElems;
+  if (op === 'CircularConv2d') return 2 * inElems + 4 * outElems;
+  if (
+    op === 'PatchEmbed' ||
+    op === 'Unpatchify' ||
+    op === 'GridDownsample' ||
+    op === 'GridUpsample' ||
+    op === 'Linear' ||
+    op === 'ForecastHead'
+  ) {
+    return 2 * (inElems + outElems);
+  }
+  return 2 * outElems;
+}
+
 export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult {
   const errors: string[] = [];
   const warnings: DiagnosticHint[] = [];
@@ -381,6 +425,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
 
   let totalParams = 0;
   let totalFlops = 0;
+  let totalActBytes = 0;
   let headMode = 'residual_diff_norm';
   let hasGlobalSkip = false;
   const lnStyles: string[] = [];
@@ -422,6 +467,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
         const eShapes: Record<string, TensorShapeInfo> = {};
         let sp = 0;
         let sf = 0;
+        let sAct = 0;
         const sgOut: Record<string, TensorShapeInfo> = {};
         const localDiags: NodeDiagnostic[] = [];
 
@@ -446,6 +492,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
             nShapes[sn.id] = r.outs;
             sp += r.params;
             sf += r.flops;
+            sAct += estimateOpActBytes(sn, si, r.outs);
             if (sn.op === 'Output' && r.outs.out) sgOut[String(sn.params.port ?? 'out')] = r.outs.out;
             localDiags.push({
               node_id: sn.id,
@@ -465,6 +512,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
         const effP = node.op === 'RepeatBlock' && share ? sp : sp * rep;
         totalParams += effP;
         totalFlops += sf * rep;
+        totalActBytes += sAct * rep;
         macroNodeShapes[node.id] = sgOut;
 
         const st = detectLnStyle(sg);
@@ -488,6 +536,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
         macroNodeShapes[node.id] = r.outs;
         totalParams += r.params;
         totalFlops += r.flops;
+        totalActBytes += estimateOpActBytes(node, inpMap, r.outs);
       }
     }
   }
@@ -582,7 +631,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
           : Math.ceil(latSize / ps) * Math.ceil(lonSize / ps);
       if (latSize % ps !== 0 || lonSize % ps !== 0) oddPadTriggered = true;
       if (!vitWarnEmitted) {
-        if (nTok > 2048) {
+        if (nTok >= 2048) {
           warnings.push({
             severity: 'warn',
             code: 'VIT_TOKEN_EXPLOSION',
@@ -607,7 +656,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
     } else if (node.op === 'GridToTokens') {
       const outSh = shapes.out;
       const nTok = outSh && outSh.domain === 'Tokens' ? outSh.dims[1] : latSize * lonSize;
-      if (!vitWarnEmitted && nTok > 2048) {
+      if (!vitWarnEmitted && nTok >= 2048) {
         warnings.push({
           severity: 'warn',
           code: 'VIT_TOKEN_EXPLOSION',
@@ -634,9 +683,19 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
     });
   }
 
+  const batchSize = 32;
   const paramMb = (totalParams * 16) / 1024 ** 2;
-  const actMb = (totalFlops / 1e6) * 0.045;
-  const estVram = Number(Math.max(0.4, (paramMb + actMb + 280) / 1024).toFixed(2));
+  const actMb = (totalActBytes * batchSize) / 1024 ** 2;
+  const estVram = Number(Math.max(0.4, (paramMb + actMb * 1.15 + 320) / 1024).toFixed(2));
+  if (estVram >= 12.0) {
+    warnings.push({
+      severity: 'warn',
+      code: 'HIGH_VRAM_RISK',
+      title: `VRAM 消費が非常に大きい構成です (推定 ${estVram.toFixed(1)} GB / B=32)`,
+      message: `1-step・batch_size=32 時点で推定 ${estVram.toFixed(1)} GB を消費します（Colab T4 は 15 GB）。Rollout 学習ではさらに増加して OOM になりやすいため、batch_size を下げるか、GridDownsample / PatchEmbed でトークン数を減らすことを推奨します。`,
+      scope: 'macro',
+    });
+  }
   const years = Math.max(1, ds.train_end_year - ds.start_year + 1);
   const samples = years * 365 * (24 / ds.step_hours);
   const estEta = Number(Math.max(1.5, (samples * Math.max(1, totalFlops) * 3) / 18e12 + 1.2).toFixed(1));

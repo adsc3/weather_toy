@@ -80,6 +80,28 @@ def resolve_rollout_schedule(train_cfg: dict[str, Any]) -> tuple[list[dict[str, 
     return resolve_rollout_schedule_with_stages(train_cfg)
 
 
+def _is_cuda_oom(exc: BaseException) -> bool:
+    oom_types: list[type[BaseException]] = []
+    if hasattr(torch, "cuda") and hasattr(torch.cuda, "OutOfMemoryError"):
+        oom_types.append(torch.cuda.OutOfMemoryError)
+    if hasattr(torch, "OutOfMemoryError"):
+        oom_types.append(torch.OutOfMemoryError)
+    if oom_types and isinstance(exc, tuple(oom_types)):
+        return True
+    if isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower():
+        return True
+    return False
+
+
+def _format_oom_error(exc: BaseException, eff_bs: int, stage_label: str) -> str:
+    short = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    return (
+        f"GPU メモリ (VRAM) 不足により学習を停止しました（{stage_label}・batch_size={eff_bs} でも OOM）。"
+        "batch_size を下げるか、GridDownsample / PatchEmbed でトークン数を削減、"
+        f"または Attention の heads・層数を減らして再実行してください。（{short}）"
+    )
+
+
 class RealTrainingJob:
     """Runs real PyTorch training on a background thread with replayable SSE event log."""
 
@@ -105,6 +127,9 @@ class RealTrainingJob:
         self.rollout_stages, self.epoch_plan = resolve_rollout_schedule(self.train_cfg)
         self.total_epochs = len(self.epoch_plan)
         self.current_epoch = 0
+        self.current_batch = 0
+        self.total_batches = 0
+        self.phase = "init"
         self.stage = "モデル初期化中..."
         self.device_str = ""
         self.gpu_name: str | None = None
@@ -112,8 +137,11 @@ class RealTrainingJob:
         self.data_residency = ""
         self.latest_perf: dict[str, Any] | None = None
         self.status_message = ""
+        self.status_level = "info"
+        self.oom_notice = ""
         self.stop_requested = False
         self.latest_lr: float | None = None
+        self.latest_batch_loss: float | None = None
         self.loss_history: list[dict[str, Any]] = []
         self.latest_metrics: dict[str, Any] | None = None
         self.started_at = time.time()
@@ -126,7 +154,13 @@ class RealTrainingJob:
         self.stop_event.set()
         with self._lock:
             self.stop_requested = True
-            self.status_message = "停止要求を受け付けました（現エポック完了後に検証・保存します）..."
+        self._emit(
+            {
+                "type": "status",
+                "level": "warn",
+                "message": "停止要求を受け付けました（現在のバッチ完了後に停止処理へ移行します）...",
+            }
+        )
 
     def _emit(self, payload: dict[str, Any]) -> None:
         with self._lock:
@@ -140,10 +174,41 @@ class RealTrainingJob:
                     self.amp_mode = str(payload["amp_mode"])
                 if payload.get("data_residency"):
                     self.data_residency = str(payload["data_residency"])
+                self.phase = "init"
                 self.stage = f"モデル初期化 ({self.device_str or 'cpu'})"
+            elif ev_type == "progress":
+                if payload.get("epoch") is not None:
+                    self.current_epoch = int(payload["epoch"])
+                if payload.get("total_epochs") is not None:
+                    self.total_epochs = int(payload["total_epochs"])
+                if payload.get("batch") is not None:
+                    self.current_batch = int(payload["batch"])
+                if payload.get("total_batches") is not None:
+                    self.total_batches = int(payload["total_batches"])
+                if payload.get("phase"):
+                    self.phase = str(payload["phase"])
+                if payload.get("stage"):
+                    self.stage = str(payload["stage"])
+                if payload.get("lr") is not None:
+                    self.latest_lr = float(payload["lr"])
+                if payload.get("batch_loss") is not None:
+                    self.latest_batch_loss = float(payload["batch_loss"])
+                if payload.get("effective_batch_size") is not None or payload.get("samples_per_sec") is not None:
+                    prev_perf = dict(self.latest_perf or {})
+                    prev_perf.setdefault("data_residency", self.data_residency)
+                    prev_perf.setdefault("amp_mode", self.amp_mode)
+                    prev_perf.setdefault("gpu_name", self.gpu_name)
+                    if payload.get("effective_batch_size") is not None:
+                        prev_perf["effective_batch_size"] = payload["effective_batch_size"]
+                    if payload.get("samples_per_sec") is not None:
+                        prev_perf["samples_per_sec"] = payload["samples_per_sec"]
+                    self.latest_perf = prev_perf
             elif ev_type == "epoch":
                 self.current_epoch = int(payload.get("epoch", self.current_epoch))
                 self.total_epochs = int(payload.get("total_epochs", self.total_epochs))
+                self.current_batch = 0
+                self.total_batches = 0
+                self.phase = "epoch_done"
                 if payload.get("stage"):
                     self.stage = str(payload["stage"])
                 if payload.get("metrics"):
@@ -178,11 +243,23 @@ class RealTrainingJob:
                 )
             elif ev_type == "status" and payload.get("message"):
                 self.status_message = str(payload["message"])
+                self.status_level = str(payload.get("level", "info"))
+                if payload.get("oom_notice"):
+                    self.oom_notice = str(payload["oom_notice"])
+                if payload.get("effective_batch_size") is not None:
+                    prev_perf = dict(self.latest_perf or {})
+                    prev_perf["effective_batch_size"] = payload["effective_batch_size"]
+                    self.latest_perf = prev_perf
             elif ev_type == "done":
+                self.phase = "done"
+                self.status_level = "info"
                 if payload.get("metrics"):
                     self.latest_metrics = payload["metrics"]
                 self.status_message = f"実学習・フル検証完了 ({payload.get('duration_sec', '')}s)"
             elif ev_type == "error" and payload.get("message"):
+                self.phase = "error"
+                self.stage = "エラー停止"
+                self.status_level = "error"
                 self.status_message = f"エラー: {payload['message']}"
             self._event_log.append(payload)
 
@@ -209,8 +286,14 @@ class RealTrainingJob:
                 "current_lr": self.latest_lr,
                 "epoch": self.current_epoch,
                 "total_epochs": self.total_epochs,
+                "batch": self.current_batch,
+                "total_batches": self.total_batches,
+                "phase": self.phase,
+                "batch_loss": self.latest_batch_loss,
                 "stage": self.stage,
                 "status_message": self.status_message,
+                "status_level": self.status_level,
+                "oom_notice": self.oom_notice,
                 "stop_requested": self.stop_requested,
                 "done": self.done,
                 "loss_history": list(self.loss_history),
@@ -301,6 +384,7 @@ class RealTrainingJob:
             loss_history: list[dict[str, Any]] = []
             ep_secs: list[float] = []
             ep_sps: list[float] = []
+            total_completed_batches = 0
 
             for ep, k_roll in enumerate(self.epoch_plan, start=1):
                 if self.stop_event.is_set():
@@ -310,9 +394,14 @@ class RealTrainingJob:
                 eff_bs = oom_bs_override.get(
                     k_roll, _effective_batch_size(batch_size, k_roll, device, lat_size=pack.lat_size)
                 )
+                stopped_mid_epoch = False
 
                 while True:
+                    if self.stop_event.is_set():
+                        stopped_mid_epoch = True
+                        break
                     ep_t0 = time.perf_counter()
+                    last_progress_t = ep_t0
                     n_samples_ep = batcher.num_samples("train", h_steps, k_roll)
                     raw_batches_ep = max(1, math.ceil(n_samples_ep / max(1, eff_bs)))
                     n_batches_ep = (
@@ -332,6 +421,23 @@ class RealTrainingJob:
                     val_1step_sum = torch.zeros((), device=device, dtype=torch.float32)
                     n_va_batches = 0
 
+                    self._emit(
+                        {
+                            "type": "progress",
+                            "mode": "real-pytorch",
+                            "epoch": ep,
+                            "total_epochs": epochs,
+                            "batch": 0,
+                            "total_batches": n_batches_ep,
+                            "phase": "train",
+                            "rollout_steps": k_roll,
+                            "stage": stage_label,
+                            "effective_batch_size": eff_bs,
+                            "progress": round((ep - 1) / max(1, epochs), 4),
+                            "elapsed_sec": 0.0,
+                        }
+                    )
+
                     try:
                         model.train()
                         for bi, (hb, tb, fb) in enumerate(
@@ -345,6 +451,7 @@ class RealTrainingJob:
                             )
                         ):
                             if self.stop_event.is_set():
+                                stopped_mid_epoch = True
                                 break
                             if max_batches_per_epoch > 0 and bi >= max_batches_per_epoch:
                                 break
@@ -396,8 +503,55 @@ class RealTrainingJob:
                                     ).detach().float()
                             n_tr_batches += 1
                             n_tr_samples += int(hb.shape[0])
+                            total_completed_batches += 1
+
+                            now_t = time.perf_counter()
+                            if n_tr_batches == 1 or n_tr_batches >= n_batches_ep or (now_t - last_progress_t) >= 0.75:
+                                last_progress_t = now_t
+                                elapsed_ep = max(1e-3, now_t - ep_t0)
+                                running_loss = round(float(tr_loss_sum.item()) / max(1, n_tr_batches), 5)
+                                frac = min(1.0, n_tr_batches / max(1, n_batches_ep))
+                                self._emit(
+                                    {
+                                        "type": "progress",
+                                        "mode": "real-pytorch",
+                                        "epoch": ep,
+                                        "total_epochs": epochs,
+                                        "batch": n_tr_batches,
+                                        "total_batches": n_batches_ep,
+                                        "phase": "train",
+                                        "rollout_steps": k_roll,
+                                        "stage": stage_label,
+                                        "effective_batch_size": eff_bs,
+                                        "batch_loss": running_loss,
+                                        "lr": float(f"{batch_lr:.6g}"),
+                                        "elapsed_sec": round(elapsed_ep, 1),
+                                        "samples_per_sec": round(n_tr_samples / elapsed_ep, 1),
+                                        "progress": round(((ep - 1) + frac * 0.9) / max(1, epochs), 4),
+                                    }
+                                )
+
+                        if stopped_mid_epoch or self.stop_event.is_set():
+                            stopped_mid_epoch = True
+                            break
 
                         # Validation pass (matched k_roll + parallel 1-step)
+                        self._emit(
+                            {
+                                "type": "progress",
+                                "mode": "real-pytorch",
+                                "epoch": ep,
+                                "total_epochs": epochs,
+                                "batch": n_tr_batches,
+                                "total_batches": n_batches_ep,
+                                "phase": "val",
+                                "rollout_steps": k_roll,
+                                "stage": stage_label,
+                                "effective_batch_size": eff_bs,
+                                "elapsed_sec": round(time.perf_counter() - ep_t0, 1),
+                                "progress": round(((ep - 1) + 0.92) / max(1, epochs), 4),
+                            }
+                        )
                         model.eval()
                         val_amp_ctx = (
                             torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True)
@@ -409,6 +563,9 @@ class RealTrainingJob:
                             for bi, (hb, tb, fb) in enumerate(
                                 batcher.iter_batches("val", h_steps, k_roll, eff_bs, shuffle=False)
                             ):
+                                if self.stop_event.is_set():
+                                    stopped_mid_epoch = True
+                                    break
                                 if val_cap > 0 and bi >= val_cap:
                                     break
                                 pred = model.rollout(hb, static_t, fb)
@@ -420,20 +577,32 @@ class RealTrainingJob:
                                     val_1step_sum += criterion(pred[:, :1], tb[:, :1]).detach().float()
                                 n_va_batches += 1
                         break
-                    except torch.cuda.OutOfMemoryError:
+                    except Exception as exc:
+                        if not _is_cuda_oom(exc):
+                            raise
                         optimizer.zero_grad(set_to_none=True)
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
-                        if eff_bs <= 4:
-                            raise
-                        eff_bs = max(4, eff_bs // 2)
+                        if self.stop_event.is_set():
+                            stopped_mid_epoch = True
+                            break
+                        if eff_bs <= 2:
+                            raise RuntimeError(_format_oom_error(exc, eff_bs, stage_label)) from exc
+                        prev_bs = eff_bs
+                        eff_bs = max(2, eff_bs // 2)
                         oom_bs_override[k_roll] = eff_bs
                         self._emit(
                             {
                                 "type": "status",
-                                "message": f"VRAM 不足を検知したため {k_roll}-step のバッチサイズを {eff_bs} に縮小して再試行中...",
+                                "level": "warn",
+                                "effective_batch_size": eff_bs,
+                                "oom_notice": f"VRAM 不足のため {stage_label} のバッチサイズを {prev_bs} → {eff_bs} に自動縮小しました",
+                                "message": f"VRAM 不足を検知したため {stage_label} のバッチサイズを {prev_bs} → {eff_bs} に縮小して再試行中...",
                             }
                         )
+
+                if stopped_mid_epoch:
+                    break
 
                 # Single synchronization point per epoch for loss readouts + exact elapsed timing
                 tr_avg = round(float(tr_loss_sum.item()) / max(1, n_tr_batches), 5) if n_tr_batches else 0.0
@@ -452,6 +621,7 @@ class RealTrainingJob:
                         self._emit(
                             {
                                 "type": "status",
+                                "level": "info",
                                 "message": (
                                     f"Epoch {ep}: Val 1-step Loss が {lr_cfg.plateau_patience} ep "
                                     f"停滞したため LR を ×{lr_cfg.plateau_factor} に減衰しました"
@@ -463,6 +633,22 @@ class RealTrainingJob:
                 lr_start_out = float(f"{(ep_lr_start if ep_lr_start is not None else ep_lr_end):.6g}")
 
                 # Quick 6-case rollout check during training for live RMSE/ACC curves
+                self._emit(
+                    {
+                        "type": "progress",
+                        "mode": "real-pytorch",
+                        "epoch": ep,
+                        "total_epochs": epochs,
+                        "batch": n_tr_batches,
+                        "total_batches": n_batches_ep,
+                        "phase": "quick_eval",
+                        "rollout_steps": k_roll,
+                        "stage": stage_label,
+                        "effective_batch_size": eff_bs,
+                        "elapsed_sec": round(time.perf_counter() - ep_t0, 1),
+                        "progress": round(((ep - 1) + 0.96) / max(1, epochs), 4),
+                    }
+                )
                 quick_ver = run_verification(
                     model,
                     pack,
@@ -536,8 +722,30 @@ class RealTrainingJob:
                     }
                 )
 
+            if self.stop_event.is_set() and total_completed_batches == 0:
+                self._emit(
+                    {
+                        "type": "error",
+                        "message": "学習は 1 バッチも完了する前に停止されました（チェックポイントは保存されていません）。",
+                    }
+                )
+                return
+
             # Full post-training WeatherBench verification on held-out Test set (24 inits)
-            self._emit({"type": "status", "message": "テストデータでフル検証 (Verification) を実行中..."})
+            self._emit(
+                {
+                    "type": "progress",
+                    "mode": "real-pytorch",
+                    "epoch": len(loss_history),
+                    "total_epochs": epochs,
+                    "batch": 0,
+                    "total_batches": 0,
+                    "phase": "full_eval",
+                    "stage": "テストデータ フル検証中",
+                    "progress": 0.99,
+                }
+            )
+            self._emit({"type": "status", "level": "info", "message": "テストデータでフル検証 (Verification) を実行中..."})
             n_eval_inits = int(self.train_cfg.get("eval_inits", 24))
             full_ver = run_verification(model, pack, device, max_lead_hours=120, max_inits=n_eval_inits)
 
@@ -629,7 +837,12 @@ class RealTrainingJob:
                 }
             )
         except Exception as exc:
-            self._emit({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+            msg = (
+                _format_oom_error(exc, 1, "検証/初期化")
+                if _is_cuda_oom(exc)
+                else (str(exc) if isinstance(exc, RuntimeError) and "VRAM" in str(exc) else f"{type(exc).__name__}: {exc}")
+            )
+            self._emit({"type": "error", "message": msg})
         finally:
             with self._lock:
                 self.done = True

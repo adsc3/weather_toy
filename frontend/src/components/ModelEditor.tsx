@@ -1557,14 +1557,16 @@ function ModelEditorInner({
             <div className="diag-metric">
               <span>
                 <TermTip
-                  title="推定 VRAM (AMP)"
-                  tip="混合精度（BF16 / FP16）学習時の GPU メモリ消費目安。ViT のトークン数や解像度・バッチサイズが大きいほど増加します。"
+                  title="推定 VRAM (AMP / B=32)"
+                  tip="混合精度（BF16 / FP16）・batch_size=32・1-step 学習時の GPU メモリ消費目安（Attention の O(N²) バッファを含む）。Rollout 学習時はステップ数に比例して増加します。"
                   align="right"
                 >
                   推定 VRAM (AMP)
                 </TermTip>
               </span>
-              <strong>{validation.estimated_vram_gb.toFixed(2)} GB</strong>
+              <strong style={validation.estimated_vram_gb >= 12 ? { color: 'var(--crimson)' } : undefined}>
+                {validation.estimated_vram_gb.toFixed(2)} GB
+              </strong>
             </div>
             <div className="diag-metric">
               <span>T4 1エポック目安</span>

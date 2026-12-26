@@ -659,6 +659,53 @@ def _infer_single_op(
     return {}, 0, 0, errs
 
 
+def _estimate_op_act_bytes(
+    node: NodeSpec,
+    inputs: dict[str, TensorShapeInfo],
+    outs: dict[str, TensorShapeInfo],
+) -> int:
+    """Estimate saved activation bytes per single sample (AMP fp16/bf16 training)."""
+    op = node.op
+    if op in ("Input", "Output", "Subgraph", "RepeatBlock"):
+        return 0
+    inp = inputs.get("in") or inputs.get("a")
+    out = outs.get("out")
+    in_elems = (_spatial_size(inp) * inp.dims[-1]) if (inp is not None and inp.dims) else 0
+    out_elems = (_spatial_size(out) * out.dims[-1]) if (out is not None and out.dims) else 0
+    p = node.params
+
+    if op == "MultiHeadSelfAttention" and inp is not None and inp.domain == "Tokens":
+        n_tok = inp.dims[1]
+        d = inp.dims[-1]
+        heads = max(1, int(p.get("heads", 4)))
+        # QKV + proj saved tensors (fp16) + [heads, N, N] attention scores/softmax/backward buffers
+        # (especially on Turing/T4 where FlashAttention-2 is unavailable and math SDPA materializes N×N).
+        return 12 * n_tok * d + 6 * heads * n_tok * n_tok
+
+    if op == "MLP" and inp is not None:
+        d = inp.dims[-1]
+        ratio = float(p.get("ratio", 4))
+        act = str(p.get("act", "gelu"))
+        hidden = max(4, int(round(d * ratio)))
+        spat = _spatial_size(inp)
+        hidden_mult = 3 if act == "swiglu" else 2
+        return (in_elems + out_elems + spat * hidden * hidden_mult) * 2
+
+    if op in ("LayerNorm", "RMSNorm", "GroupNorm"):
+        return 4 * out_elems
+
+    if op == "SpectralConv2d":
+        return 12 * out_elems
+
+    if op == "CircularConv2d":
+        return 2 * in_elems + 4 * out_elems
+
+    if op in ("PatchEmbed", "Unpatchify", "GridDownsample", "GridUpsample", "Linear", "ForecastHead"):
+        return 2 * (in_elems + out_elems)
+
+    return 2 * out_elems
+
+
 def _validate_subgraph(
     ref: str,
     graph: GraphSpec,
@@ -671,19 +718,20 @@ def _validate_subgraph(
     dict[str, TensorShapeInfo],
     int,
     int,
+    int,
     list[NodeDiagnostic],
     list[str],
     list[str],
 ]:
-    """Validate a subgraph DAG and return outputs, shapes, params, flops, diags, errors, pad_modes."""
+    """Validate a subgraph DAG and return outputs, shapes, params, flops, act_bytes, diags, errors, pad_modes."""
     errs: list[str] = []
     if depth > 4:
-        return {}, {}, {}, 0, 0, [], [f"[{ref}] サブグラフのネストが深すぎます。"], []
+        return {}, {}, {}, 0, 0, 0, [], [f"[{ref}] サブグラフのネストが深すぎます。"], []
 
     order, sort_errs = _topo_sort(graph, ref)
     errs.extend(sort_errs)
     if sort_errs:
-        return {}, {}, {}, 0, 0, [], errs, []
+        return {}, {}, {}, 0, 0, 0, [], errs, []
 
     node_outputs: dict[str, dict[str, TensorShapeInfo]] = {}
     edge_shapes: dict[str, TensorShapeInfo] = {}
@@ -691,6 +739,7 @@ def _validate_subgraph(
     pad_modes: list[str] = []
     total_params = 0
     total_flops = 0
+    total_act_bytes = 0
     subgraph_out: dict[str, TensorShapeInfo] = {}
 
     incoming_edges: dict[str, list[EdgeSpec]] = defaultdict(list)
@@ -720,6 +769,7 @@ def _validate_subgraph(
         node_outputs[node.id] = outs
         total_params += n_params
         total_flops += n_flops
+        total_act_bytes += _estimate_op_act_bytes(node, inp_map, outs)
 
         if node.op == "Output" and "out" in outs:
             out_port = str(node.params.get("port", "out"))
@@ -744,7 +794,17 @@ def _validate_subgraph(
         if "out" in last_outs:
             subgraph_out["out"] = last_outs["out"]
 
-    return subgraph_out, node_outputs, edge_shapes, total_params, total_flops, diags, errs, pad_modes
+    return (
+        subgraph_out,
+        node_outputs,
+        edge_shapes,
+        total_params,
+        total_flops,
+        total_act_bytes,
+        diags,
+        errs,
+        pad_modes,
+    )
 
 
 def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
@@ -765,6 +825,7 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
 
     total_params = 0
     total_flops = 0
+    total_act_bytes = 0
     head_mode = "residual_diff_norm"
     has_global_skip = False
     ln_styles: list[str] = []
@@ -798,7 +859,7 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
                 repeat = max(1, int(node.params.get("repeat", 1))) if node.op == "RepeatBlock" else 1
                 share_weights = bool(node.params.get("share_weights", False))
 
-                sg_out, s_n_sh, s_e_sh, s_p, s_f, s_d, s_errs, s_pads = _validate_subgraph(
+                sg_out, s_n_sh, s_e_sh, s_p, s_f, s_act, s_d, s_errs, s_pads = _validate_subgraph(
                     ref, sg, inp_map, dataset, depth=1
                 )
                 errors.extend(s_errs)
@@ -811,6 +872,7 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
                 eff_flops = s_f * repeat
                 total_params += eff_params
                 total_flops += eff_flops
+                total_act_bytes += s_act * repeat
                 macro_node_shapes[node.id] = sg_out
 
                 # Detect Pre-LN vs Post-LN in RepeatBlock / processor-like subgraphs
@@ -865,6 +927,7 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
                 macro_node_shapes[node.id] = outs
                 total_params += n_params
                 total_flops += n_flops
+                total_act_bytes += _estimate_op_act_bytes(node, inp_map, outs)
                 primary_out = outs.get("out") or (next(iter(outs.values())) if outs else None)
                 node_diags.append(
                     NodeDiagnostic(
@@ -1006,7 +1069,7 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
             if (lat_size % ps != 0) or (lon_size % ps != 0):
                 odd_pad_triggered = True
             if not vit_warn_emitted:
-                if n_tok > 2048:
+                if n_tok >= 2048:
                     warnings.append(
                         DiagnosticHint(
                             severity="warn",
@@ -1040,7 +1103,7 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
         elif n.op == "GridToTokens":
             out_sh = shapes_map.get("out")
             n_tok = out_sh.dims[1] if (out_sh is not None and out_sh.domain == "Tokens") else (lat_size * lon_size)
-            if not vit_warn_emitted and n_tok > 2048:
+            if not vit_warn_emitted and n_tok >= 2048:
                 warnings.append(
                     DiagnosticHint(
                         severity="warn",
@@ -1075,11 +1138,26 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
             )
         )
 
-    # VRAM & ETA estimate (AMP fp16, batch_size=32 on T4)
+    # Shape-based VRAM & ETA estimate (AMP fp16/bf16, batch_size=32, 1-step training on T4)
     batch_size = 32
-    param_mb = (total_params * 4 * 4) / (1024**2)  # weights + grads + AdamW states
-    act_mb = (total_flops / 1e6) * 0.045 * (batch_size / 32)
-    est_vram_gb = round(max(0.4, (param_mb + act_mb + 280.0) / 1024.0), 2)
+    param_mb = (total_params * 16) / (1024**2)  # weights + grads + AdamW states
+    act_mb = (total_act_bytes * batch_size) / (1024**2)
+    est_vram_gb = round(max(0.4, (param_mb + act_mb * 1.15 + 320.0) / 1024.0), 2)
+
+    if est_vram_gb >= 12.0:
+        warnings.append(
+            DiagnosticHint(
+                severity="warn",
+                code="HIGH_VRAM_RISK",
+                title=f"VRAM 消費が非常に大きい構成です (推定 {est_vram_gb:.1f} GB / B=32)",
+                message=(
+                    f"1-step・batch_size=32 時点で推定 {est_vram_gb:.1f} GB を消費します（Colab T4 は 15 GB）。"
+                    "Rollout 学習ではさらに増加して OOM になりやすいため、batch_size を下げるか、"
+                    "GridDownsample / PatchEmbed でトークン数を減らすことを推奨します。"
+                ),
+                scope="macro",
+            )
+        )
 
     years = max(1, dataset.train_end_year - dataset.start_year + 1)
     steps_per_year = 365 * (24 // dataset.step_hours)
