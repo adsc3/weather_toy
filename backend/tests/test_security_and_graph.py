@@ -462,17 +462,39 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
             ),
             subgraphs={"vit_block": vit_ir.subgraphs["vit_block"]},
         )
-        val_2048 = validate_and_infer(vit_nopatch, ds)
+        val_2048 = validate_and_infer(vit_nopatch, ds, batch_size=32, max_rollout_steps=1, vram_budget_gb=14.6)
         self.assertTrue(val_2048.valid, val_2048.errors)
-        # Must warn on exact 2048 tokens AND high VRAM risk
         codes = {w.code for w in val_2048.warnings}
         self.assertIn("VIT_TOKEN_EXPLOSION", codes)
         self.assertIn("HIGH_VRAM_RISK", codes)
+        self.assertEqual(val_2048.estimated_vram_batch_size, 32)
+        self.assertAlmostEqual(val_2048.vram_budget_gb, 14.6, places=1)
+        self.assertTrue(val_2048.vram_budget_detected)
         # Realistic ordering: UNet < 512-tok ViT << 2048-tok patch-free ViT (~15-17 GB at B=32)
         self.assertLess(val_unet.estimated_vram_gb, 2.0)
         self.assertGreater(val_vit.estimated_vram_gb, 1.0)
         self.assertGreater(val_2048.estimated_vram_gb, 12.0)
         self.assertGreater(val_2048.estimated_vram_gb, val_vit.estimated_vram_gb * 5.0)
+
+        # Dynamic GPU budget: same 2048-tok ViT at B=32 fits comfortably on A100 (40 GB) -> no HIGH_VRAM_RISK
+        val_a100 = validate_and_infer(vit_nopatch, ds, batch_size=32, max_rollout_steps=1, vram_budget_gb=40.0)
+        self.assertNotIn("HIGH_VRAM_RISK", {w.code for w in val_a100.warnings})
+        self.assertNotIn("VRAM_ROLLOUT_IMPOSSIBLE", {w.code for w in val_a100.warnings})
+
+        # Rollout-only caution: B=16 1-step fits (~8 GB < 12.4 GB), 4-step exceeds T4 (~31 GB), B=1 fits (~2.3 GB)
+        val_roll_caution = validate_and_infer(vit_nopatch, ds, batch_size=16, max_rollout_steps=4, vram_budget_gb=14.6)
+        self.assertIn("ROLLOUT_VRAM_CAUTION", {w.code for w in val_roll_caution.warnings})
+        self.assertLess(val_roll_caution.estimated_vram_gb, 12.4)
+        self.assertGreater(val_roll_caution.estimated_rollout_vram_gb, 14.6)
+        self.assertLess(val_roll_caution.estimated_rollout_min_vram_gb, 12.0)
+
+        # Rollout impossible even at B=1: 128x64 (8192 tokens) patch-free ViT with 4-step rollout on T4 (14.6 GB)
+        ds_128 = DatasetConfig(variables=["Z500"], history_steps=2, resolution="128x64")
+        val_impossible = validate_and_infer(vit_nopatch, ds_128, batch_size=8, max_rollout_steps=4, vram_budget_gb=14.6)
+        imp_warns = [w for w in val_impossible.warnings if w.code == "VRAM_ROLLOUT_IMPOSSIBLE"]
+        self.assertEqual(len(imp_warns), 1)
+        self.assertEqual(imp_warns[0].severity, "error")
+        self.assertGreater(val_impossible.estimated_rollout_min_vram_gb, 14.6)
 
 
 if __name__ == "__main__":

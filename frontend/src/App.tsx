@@ -45,7 +45,7 @@ import {
   type TrainConfig,
   type ValidationResult,
 } from './types/modelIr';
-import { resolveLRScheduleConfig } from './engine/lrSchedule';
+import { resolveEffectiveStageSpans, resolveLRScheduleConfig } from './engine/lrSchedule';
 
 const DEFAULT_DATASET: DatasetConfig = {
   variables: ['Z500'],
@@ -98,6 +98,14 @@ function loadLocalModelsFallback(): SavedModelRecord[] {
   }
 }
 
+function computeMaxRolloutSteps(trainCfg: TrainConfig): number {
+  let maxK = 1;
+  for (const s of resolveEffectiveStageSpans(trainCfg)) {
+    if (s.steps > maxK) maxK = s.steps;
+  }
+  return maxK;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<StudioTab>('editor');
   const [presets, setPresets] = useState<ModelIR[]>(BUILTIN_PRESETS);
@@ -123,12 +131,24 @@ export function App() {
   const [trainBadge, setTrainBadge] = useState<string | null>(null);
   const fetchPollRef = useRef<number | null>(null);
 
-  // Instant client-side shape inference (only re-runs on structural IR or dataset edits, never on pure node drags)
+  const batchSize = trainCfg.batch_size;
+  const gpuVramBudget = health.gpu_vram_total_gb ?? null;
+  const maxRolloutSteps = computeMaxRolloutSteps(trainCfg);
+
+  // Instant client-side shape inference (only re-runs on structural IR, dataset, or VRAM param edits)
   const localValidation = useMemo(() => {
     void structureVersion;
-    return validateLocal(irRef.current, dataset);
-  }, [structureVersion, dataset]);
-  const validation = remoteValidation ?? localValidation;
+    return validateLocal(irRef.current, dataset, {
+      batchSize,
+      maxRolloutSteps,
+      vramBudgetGb: gpuVramBudget,
+    });
+  }, [structureVersion, dataset, batchSize, maxRolloutSteps, gpuVramBudget]);
+  const remoteFresh =
+    remoteValidation !== null &&
+    (remoteValidation.estimated_vram_batch_size ?? batchSize) === batchSize &&
+    (remoteValidation.estimated_max_rollout_steps ?? maxRolloutSteps) === maxRolloutSteps;
+  const validation = remoteFresh ? remoteValidation : localValidation;
 
   const refreshPacks = useCallback(async () => {
     const [packs, inv] = await Promise.all([listDatasetsRemote(), getDataCacheRemote()]);
@@ -316,7 +336,7 @@ export function App() {
     };
   }, [attachFetchPoller]);
 
-  // Debounced backend validation sync (only on structural IR or dataset changes, not pure layout moves)
+  // Debounced backend validation sync (only on structural IR, dataset, or VRAM param changes, not pure layout moves)
   useEffect(() => {
     if (!health.online) {
       setRemoteValidation(null);
@@ -325,14 +345,18 @@ export function App() {
     let cancelled = false;
     const snapshotIr = irRef.current;
     const timer = window.setTimeout(async () => {
-      const res = await validateGraphRemote(snapshotIr, dataset);
+      const res = await validateGraphRemote(snapshotIr, dataset, {
+        batchSize: trainCfg.batch_size,
+        maxRolloutSteps,
+        vramBudgetGb: health.gpu_vram_total_gb ?? null,
+      });
       if (!cancelled && res) setRemoteValidation(res);
     }, 140);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [health.online, structureVersion, dataset]);
+  }, [health.online, health.gpu_vram_total_gb, structureVersion, dataset, trainCfg.batch_size, maxRolloutSteps]);
 
   // Debounced data estimate sync (also refreshes after fetch/delete via dataRevision)
   useEffect(() => {

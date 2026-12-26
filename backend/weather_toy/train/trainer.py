@@ -586,10 +586,10 @@ class RealTrainingJob:
                         if self.stop_event.is_set():
                             stopped_mid_epoch = True
                             break
-                        if eff_bs <= 2:
+                        if eff_bs <= 1:
                             raise RuntimeError(_format_oom_error(exc, eff_bs, stage_label)) from exc
                         prev_bs = eff_bs
-                        eff_bs = max(2, eff_bs // 2)
+                        eff_bs = max(1, eff_bs // 2)
                         oom_bs_override[k_roll] = eff_bs
                         self._emit(
                             {

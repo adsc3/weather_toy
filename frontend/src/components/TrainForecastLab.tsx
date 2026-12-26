@@ -634,7 +634,12 @@ export function TrainForecastLab({
   const vitPatchDiag = validation.warnings.find(
     (d) => d.code === 'VIT_TOKEN_EXPLOSION' || d.code === 'VIT_PATCH_RECOMMEND',
   );
-  const highVramDiag = validation.warnings.find((d) => d.code === 'HIGH_VRAM_RISK');
+  const vramDiag = validation.warnings.find(
+    (d) =>
+      d.code === 'VRAM_ROLLOUT_IMPOSSIBLE' ||
+      d.code === 'HIGH_VRAM_RISK' ||
+      d.code === 'ROLLOUT_VRAM_CAUTION',
+  );
   const totalInCh =
     activeVars.length * dataset.history_steps +
     countStaticChannels(dataset) +
@@ -1429,10 +1434,64 @@ export function TrainForecastLab({
               </div>
             )}
 
-            {highVramDiag && (
-              <div className="diag-card warn" style={{ padding: '7px 9px', gap: 4 }}>
-                <strong style={{ fontSize: 11 }}>⚠️ {highVramDiag.title}</strong>
-                <p style={{ fontSize: 10.5, margin: 0 }}>{highVramDiag.message}</p>
+            {(() => {
+              const bs = validation.estimated_vram_batch_size ?? trainCfg.batch_size;
+              const budget = validation.vram_budget_gb ?? 15.0;
+              const detected = Boolean(validation.vram_budget_detected);
+              const kMax = validation.estimated_max_rollout_steps ?? 1;
+              const rollVram = validation.estimated_rollout_vram_gb ?? validation.estimated_vram_gb;
+              const rollMinVram = validation.estimated_rollout_min_vram_gb ?? validation.estimated_vram_gb;
+              const isImpossible = vramDiag?.code === 'VRAM_ROLLOUT_IMPOSSIBLE';
+              const valColor = isImpossible || vramDiag?.code === 'HIGH_VRAM_RISK'
+                ? 'var(--crimson)'
+                : vramDiag?.code === 'ROLLOUT_VRAM_CAUTION'
+                  ? 'var(--amber)'
+                  : 'var(--ink-primary)';
+              return (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 10,
+                    color: 'var(--ink-secondary)',
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 'var(--radius-sm)',
+                    padding: '5px 8px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                    <span>推定 VRAM (B={bs})</span>
+                    <strong style={{ color: valColor }}>
+                      {validation.estimated_vram_gb.toFixed(2)} / {budget.toFixed(1)} GB
+                      {detected ? '' : ' (目安)'}
+                    </strong>
+                  </div>
+                  {kMax > 1 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, color: 'var(--ink-muted)' }}>
+                      <span>最大 {kMax}-step Rollout</span>
+                      <span>
+                        約 {rollVram.toFixed(1)} GB (B=1: {rollMinVram.toFixed(1)} GB)
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            {vramDiag && (
+              <div
+                className={`diag-card ${vramDiag.severity === 'error' ? 'error' : 'warn'}`}
+                role={vramDiag.severity === 'error' ? 'alert' : undefined}
+                style={{ padding: '7px 9px', gap: 4 }}
+              >
+                <strong style={{ fontSize: 11 }}>
+                  {vramDiag.severity === 'error' ? '🛑 ' : '⚠️ '}
+                  {vramDiag.title}
+                </strong>
+                <p style={{ fontSize: 10.5, margin: 0 }}>{vramDiag.message}</p>
               </div>
             )}
 

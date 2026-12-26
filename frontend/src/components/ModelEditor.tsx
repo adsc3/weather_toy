@@ -1554,20 +1554,46 @@ function ModelEditorInner({
               </span>
               <strong>{fmtParams(validation.total_params)}</strong>
             </div>
-            <div className="diag-metric">
-              <span>
-                <TermTip
-                  title="推定 VRAM (AMP / B=32)"
-                  tip="混合精度（BF16 / FP16）・batch_size=32・1-step 学習時の GPU メモリ消費目安（Attention の O(N²) バッファを含む）。Rollout 学習時はステップ数に比例して増加します。"
-                  align="right"
-                >
-                  推定 VRAM (AMP)
-                </TermTip>
-              </span>
-              <strong style={validation.estimated_vram_gb >= 12 ? { color: 'var(--crimson)' } : undefined}>
-                {validation.estimated_vram_gb.toFixed(2)} GB
-              </strong>
-            </div>
+            {(() => {
+              const bs = validation.estimated_vram_batch_size ?? 32;
+              const budget = validation.vram_budget_gb ?? 15.0;
+              const detected = Boolean(validation.vram_budget_detected);
+              const kMax = validation.estimated_max_rollout_steps ?? 1;
+              const rollVram = validation.estimated_rollout_vram_gb ?? validation.estimated_vram_gb;
+              const rollMinVram = validation.estimated_rollout_min_vram_gb ?? validation.estimated_vram_gb;
+              const hasImpossible = validation.warnings.some((w) => w.code === 'VRAM_ROLLOUT_IMPOSSIBLE');
+              const hasHigh = validation.warnings.some((w) => w.code === 'HIGH_VRAM_RISK');
+              const hasRollWarn = validation.warnings.some((w) => w.code === 'ROLLOUT_VRAM_CAUTION');
+              const vramColor =
+                hasImpossible || hasHigh
+                  ? 'var(--crimson)'
+                  : hasRollWarn
+                    ? 'var(--amber)'
+                    : undefined;
+              const budgetSrc = detected
+                ? `実機 GPU (${health.gpu_name ?? 'CUDA'}): ${budget.toFixed(1)} GB`
+                : `GPU 未検出のため Colab T4 相当 (${budget.toFixed(1)} GB) 基準`;
+              const rollNote =
+                kMax > 1
+                  ? ` / 最大 ${kMax}-step Rollout 時: 約 ${rollVram.toFixed(1)} GB（B=1 最小: 約 ${rollMinVram.toFixed(1)} GB）`
+                  : '';
+              return (
+                <div className="diag-metric">
+                  <span>
+                    <TermTip
+                      title={`推定 VRAM (AMP / B=${bs})`}
+                      tip={`Train タブ設定の batch_size=${bs}・1-step 学習時の GPU メモリ目安（Attention の O(N²) バッファ含む）。${budgetSrc}${rollNote}。`}
+                      align="right"
+                    >
+                      推定 VRAM (B={bs})
+                    </TermTip>
+                  </span>
+                  <strong style={vramColor ? { color: vramColor } : undefined}>
+                    {validation.estimated_vram_gb.toFixed(2)} / {budget.toFixed(1)} GB
+                  </strong>
+                </div>
+              );
+            })()}
             <div className="diag-metric">
               <span>T4 1エポック目安</span>
               <strong>{validation.estimated_t4_epoch_sec.toFixed(1)} 秒</strong>

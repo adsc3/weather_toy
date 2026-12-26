@@ -220,6 +220,12 @@ class ValidationResult(BaseModel):
     total_params: int = 0
     flops_per_sample: int = 0
     estimated_vram_gb: float = 0.0
+    estimated_vram_batch_size: int = 32
+    estimated_rollout_vram_gb: float = 0.0
+    estimated_rollout_min_vram_gb: float = 0.0
+    estimated_max_rollout_steps: int = 1
+    vram_budget_gb: float = 15.0
+    vram_budget_detected: bool = False
     estimated_t4_epoch_sec: float = 0.0
     ln_style: Literal["pre", "post", "mixed", "none"] = "none"
     head_mode: str = "residual_diff_norm"
@@ -807,7 +813,14 @@ def _validate_subgraph(
     )
 
 
-def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
+def validate_and_infer(
+    ir: ModelIR,
+    dataset: DatasetConfig,
+    *,
+    batch_size: int = 32,
+    max_rollout_steps: int = 1,
+    vram_budget_gb: float | None = None,
+) -> ValidationResult:
     """Validate macro & subgraph DAGs, infer shapes, compute cost, and emit educational hints."""
     errors: list[str] = []
     warnings: list[DiagnosticHint] = []
@@ -1138,22 +1151,67 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
             )
         )
 
-    # Shape-based VRAM & ETA estimate (AMP fp16/bf16, batch_size=32, 1-step training on T4)
-    batch_size = 32
-    param_mb = (total_params * 16) / (1024**2)  # weights + grads + AdamW states
-    act_mb = (total_act_bytes * batch_size) / (1024**2)
-    est_vram_gb = round(max(0.4, (param_mb + act_mb * 1.15 + 320.0) / 1024.0), 2)
+    # Dynamic shape-based VRAM & ETA estimate (AMP fp16/bf16)
+    eff_bs = max(1, min(512, int(batch_size)))
+    eff_k_max = max(1, min(24, int(max_rollout_steps)))
+    budget_detected = vram_budget_gb is not None and vram_budget_gb > 0
+    budget_gb = round(float(vram_budget_gb), 2) if budget_detected else 15.0
+    budget_label = f"実機 VRAM {budget_gb:.1f} GB" if budget_detected else f"Colab T4 相当 {budget_gb:.1f} GB 目安"
 
-    if est_vram_gb >= 12.0:
+    param_mb = (total_params * 16) / (1024**2)  # weights + grads + AdamW states
+    base_mb = param_mb + 320.0  # CUDA context + allocator overhead
+    act_per_sample_mb = (total_act_bytes / (1024**2)) * 1.15
+    est_vram_gb = round(max(0.4, (base_mb + act_per_sample_mb * eff_bs) / 1024.0), 2)
+    est_rollout_vram_gb = round(
+        max(est_vram_gb, (base_mb + act_per_sample_mb * eff_bs * eff_k_max) / 1024.0), 2
+    )
+    est_rollout_min_vram_gb = round(
+        max(0.4, (base_mb + act_per_sample_mb * 1 * eff_k_max) / 1024.0), 2
+    )
+
+    warn_threshold_gb = budget_gb * 0.85
+    hard_threshold_gb = budget_gb * 0.92
+
+    if est_rollout_min_vram_gb >= hard_threshold_gb:
+        step_desc = f"{eff_k_max}-step Rollout は" if eff_k_max > 1 else "1-step 学習でも"
+        warnings.append(
+            DiagnosticHint(
+                severity="error",
+                code="VRAM_ROLLOUT_IMPOSSIBLE",
+                title=f"VRAM 限界超過: {step_desc} batch_size=1 でも完走できない見込み",
+                message=(
+                    f"最小の batch_size=1 でも推定約 {est_rollout_min_vram_gb:.1f} GB を要するため、"
+                    f"{budget_label} では自動バッチ縮小でも OOM になり完走できない可能性が高いです。"
+                    + ("Rollout ステップ数を減らすか、" if eff_k_max > 1 else "")
+                    + "GridDownsample / PatchEmbed・層数/heads 削減でモデルを軽量化してください。"
+                ),
+                scope="macro",
+            )
+        )
+    elif est_vram_gb >= warn_threshold_gb:
         warnings.append(
             DiagnosticHint(
                 severity="warn",
                 code="HIGH_VRAM_RISK",
-                title=f"VRAM 消費が非常に大きい構成です (推定 {est_vram_gb:.1f} GB / B=32)",
+                title=f"VRAM 消費が非常に大きい構成です (推定 {est_vram_gb:.1f} / {budget_gb:.1f} GB · B={eff_bs})",
                 message=(
-                    f"1-step・batch_size=32 時点で推定 {est_vram_gb:.1f} GB を消費します（Colab T4 は 15 GB）。"
-                    "Rollout 学習ではさらに増加して OOM になりやすいため、batch_size を下げるか、"
-                    "GridDownsample / PatchEmbed でトークン数を減らすことを推奨します。"
+                    f"1-step・batch_size={eff_bs} 時点で推定 {est_vram_gb:.1f} GB を消費します（{budget_label}）。"
+                    f"batch_size を下げるか、GridDownsample / PatchEmbed でトークン数を減らすことを推奨します"
+                    f"（学習時は OOM 検知で自動バッチ縮小が働きます / B=1 最小目安: 約 {est_rollout_min_vram_gb:.1f} GB）。"
+                ),
+                scope="macro",
+            )
+        )
+    elif eff_k_max > 1 and est_rollout_vram_gb >= warn_threshold_gb:
+        warnings.append(
+            DiagnosticHint(
+                severity="warn",
+                code="ROLLOUT_VRAM_CAUTION",
+                title=f"{eff_k_max}-step Rollout 時に VRAM 上限を超過する見込み (約 {est_rollout_vram_gb:.1f} / {budget_gb:.1f} GB)",
+                message=(
+                    f"1-step (約 {est_vram_gb:.1f} GB) は収まりますが、最大 {eff_k_max}-step Rollout ステージでは "
+                    f"batch_size={eff_bs} のままでは OOM になりやすく自動バッチ縮小が働く見込みです"
+                    f"（batch_size=1 時は約 {est_rollout_min_vram_gb:.1f} GB のため完走は可能な見込み）。"
                 ),
                 scope="macro",
             )
@@ -1172,6 +1230,12 @@ def validate_and_infer(ir: ModelIR, dataset: DatasetConfig) -> ValidationResult:
         total_params=total_params,
         flops_per_sample=total_flops,
         estimated_vram_gb=est_vram_gb,
+        estimated_vram_batch_size=eff_bs,
+        estimated_rollout_vram_gb=est_rollout_vram_gb,
+        estimated_rollout_min_vram_gb=est_rollout_min_vram_gb,
+        estimated_max_rollout_steps=eff_k_max,
+        vram_budget_gb=budget_gb,
+        vram_budget_detected=budget_detected,
         estimated_t4_epoch_sec=est_epoch_sec,
         ln_style=overall_ln,
         head_mode=head_mode,

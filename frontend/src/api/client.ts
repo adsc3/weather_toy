@@ -30,6 +30,8 @@ export async function checkHealth(): Promise<HealthInfo> {
       xarray_available: Boolean(data.xarray_available),
       device: data.device,
       gpu_name: data.gpu_name ?? null,
+      gpu_vram_total_gb: typeof data.gpu_vram_total_gb === 'number' ? data.gpu_vram_total_gb : null,
+      gpu_vram_free_gb: typeof data.gpu_vram_free_gb === 'number' ? data.gpu_vram_free_gb : null,
       amp_dtype: data.amp_dtype,
     };
   } catch {
@@ -47,15 +49,30 @@ export async function fetchPresets(): Promise<ModelIR[] | null> {
   }
 }
 
+export interface ValidateVramOptions {
+  batchSize?: number;
+  maxRolloutSteps?: number;
+  vramBudgetGb?: number | null;
+}
+
 export async function validateGraphRemote(
   ir: ModelIR,
-  dataset: DatasetConfig
+  dataset: DatasetConfig,
+  vramOpts?: ValidateVramOptions
 ): Promise<ValidationResult | null> {
   try {
     const res = await fetch('/api/graph/validate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ir, dataset }),
+      body: JSON.stringify({
+        ir,
+        dataset,
+        ...(vramOpts?.batchSize ? { batch_size: vramOpts.batchSize } : {}),
+        ...(vramOpts?.maxRolloutSteps ? { max_rollout_steps: vramOpts.maxRolloutSteps } : {}),
+        ...(vramOpts?.vramBudgetGb != null && vramOpts.vramBudgetGb > 0
+          ? { vram_budget_gb: vramOpts.vramBudgetGb }
+          : {}),
+      }),
     });
     if (!res.ok) return null;
     return (await res.json()) as ValidationResult;

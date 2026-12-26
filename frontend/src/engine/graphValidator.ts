@@ -412,7 +412,13 @@ function estimateOpActBytes(
   return 2 * outElems;
 }
 
-export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult {
+export interface ValidateLocalOptions {
+  batchSize?: number;
+  maxRolloutSteps?: number;
+  vramBudgetGb?: number | null;
+}
+
+export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLocalOptions): ValidationResult {
   const errors: string[] = [];
   const warnings: DiagnosticHint[] = [];
   const padModes = new Set<string>();
@@ -683,16 +689,45 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
     });
   }
 
-  const batchSize = 32;
+  const effBs = Math.max(1, Math.min(512, Math.round(opts?.batchSize ?? 32)));
+  const effKMax = Math.max(1, Math.min(24, Math.round(opts?.maxRolloutSteps ?? 1)));
+  const budgetDetected = opts?.vramBudgetGb != null && opts.vramBudgetGb > 0;
+  const budgetGb = budgetDetected ? Number(opts!.vramBudgetGb!.toFixed(2)) : 15.0;
+  const budgetLabel = budgetDetected ? `実機 VRAM ${budgetGb.toFixed(1)} GB` : `Colab T4 相当 ${budgetGb.toFixed(1)} GB 目安`;
+
   const paramMb = (totalParams * 16) / 1024 ** 2;
-  const actMb = (totalActBytes * batchSize) / 1024 ** 2;
-  const estVram = Number(Math.max(0.4, (paramMb + actMb * 1.15 + 320) / 1024).toFixed(2));
-  if (estVram >= 12.0) {
+  const baseMb = paramMb + 320;
+  const actPerSampleMb = (totalActBytes / 1024 ** 2) * 1.15;
+  const estVram = Number(Math.max(0.4, (baseMb + actPerSampleMb * effBs) / 1024).toFixed(2));
+  const estRolloutVram = Number(Math.max(estVram, (baseMb + actPerSampleMb * effBs * effKMax) / 1024).toFixed(2));
+  const estRolloutMinVram = Number(Math.max(0.4, (baseMb + actPerSampleMb * 1 * effKMax) / 1024).toFixed(2));
+
+  const warnThresholdGb = budgetGb * 0.85;
+  const hardThresholdGb = budgetGb * 0.92;
+
+  if (estRolloutMinVram >= hardThresholdGb) {
+    const stepDesc = effKMax > 1 ? `${effKMax}-step Rollout は` : '1-step 学習でも';
+    warnings.push({
+      severity: 'error',
+      code: 'VRAM_ROLLOUT_IMPOSSIBLE',
+      title: `VRAM 限界超過: ${stepDesc} batch_size=1 でも完走できない見込み`,
+      message: `最小の batch_size=1 でも推定約 ${estRolloutMinVram.toFixed(1)} GB を要するため、${budgetLabel} では自動バッチ縮小でも OOM になり完走できない可能性が高いです。${effKMax > 1 ? 'Rollout ステップ数を減らすか、' : ''}GridDownsample / PatchEmbed・層数/heads 削減でモデルを軽量化してください。`,
+      scope: 'macro',
+    });
+  } else if (estVram >= warnThresholdGb) {
     warnings.push({
       severity: 'warn',
       code: 'HIGH_VRAM_RISK',
-      title: `VRAM 消費が非常に大きい構成です (推定 ${estVram.toFixed(1)} GB / B=32)`,
-      message: `1-step・batch_size=32 時点で推定 ${estVram.toFixed(1)} GB を消費します（Colab T4 は 15 GB）。Rollout 学習ではさらに増加して OOM になりやすいため、batch_size を下げるか、GridDownsample / PatchEmbed でトークン数を減らすことを推奨します。`,
+      title: `VRAM 消費が非常に大きい構成です (推定 ${estVram.toFixed(1)} / ${budgetGb.toFixed(1)} GB · B=${effBs})`,
+      message: `1-step・batch_size=${effBs} 時点で推定 ${estVram.toFixed(1)} GB を消費します（${budgetLabel}）。batch_size を下げるか、GridDownsample / PatchEmbed でトークン数を減らすことを推奨します（学習時は OOM 検知で自動バッチ縮小が働きます / B=1 最小目安: 約 ${estRolloutMinVram.toFixed(1)} GB）。`,
+      scope: 'macro',
+    });
+  } else if (effKMax > 1 && estRolloutVram >= warnThresholdGb) {
+    warnings.push({
+      severity: 'warn',
+      code: 'ROLLOUT_VRAM_CAUTION',
+      title: `${effKMax}-step Rollout 時に VRAM 上限を超過する見込み (約 ${estRolloutVram.toFixed(1)} / ${budgetGb.toFixed(1)} GB)`,
+      message: `1-step (約 ${estVram.toFixed(1)} GB) は収まりますが、最大 ${effKMax}-step Rollout ステージでは batch_size=${effBs} のままでは OOM になりやすく自動バッチ縮小が働く見込みです（batch_size=1 時は約 ${estRolloutMinVram.toFixed(1)} GB のため完走は可能な見込み）。`,
       scope: 'macro',
     });
   }
@@ -707,6 +742,12 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig): ValidationResult 
     total_params: totalParams,
     flops_per_sample: totalFlops,
     estimated_vram_gb: estVram,
+    estimated_vram_batch_size: effBs,
+    estimated_rollout_vram_gb: estRolloutVram,
+    estimated_rollout_min_vram_gb: estRolloutMinVram,
+    estimated_max_rollout_steps: effKMax,
+    vram_budget_gb: budgetGb,
+    vram_budget_detected: budgetDetected,
     estimated_t4_epoch_sec: estEta,
     ln_style: lnStyle,
     head_mode: headMode,

@@ -239,6 +239,9 @@ def load_presets() -> list[ModelIR]:
 class GraphRequest(BaseModel):
     ir: ModelIR
     dataset: DatasetConfig = Field(default_factory=DatasetConfig)
+    batch_size: int = Field(default=32, ge=1, le=512)
+    max_rollout_steps: int = Field(default=1, ge=1, le=24)
+    vram_budget_gb: float | None = Field(default=None, gt=0.0, le=1024.0)
 
 
 class CodegenResponse(BaseModel):
@@ -574,6 +577,35 @@ def create_app() -> FastAPI:
         allow_headers=["Content-Type", "Authorization"],
     )
 
+    def _detect_gpu_vram_gb() -> tuple[float | None, float | None]:
+        if not TORCH_AVAILABLE:
+            return None, None
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                props = torch.cuda.get_device_properties(0)
+                total_gb = round(props.total_memory / (1024**3), 2)
+                free_gb: float | None = None
+                try:
+                    free_b, total_b = torch.cuda.mem_get_info(0)
+                    total_gb = round(total_b / (1024**3), 2)
+                    # Add PyTorch's own cached-but-reusable reserved memory so post-run free isn't understated
+                    reserved_b = torch.cuda.memory_reserved(0) - torch.cuda.memory_allocated(0)
+                    eff_free_b = min(total_b, free_b + max(0, reserved_b))
+                    free_gb = round(eff_free_b / (1024**3), 2)
+                except Exception:
+                    free_gb = None
+                return total_gb, free_gb
+            if hasattr(torch, "mps") and hasattr(torch.mps, "recommended_max_memory"):
+                if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                    rec = torch.mps.recommended_max_memory()
+                    if rec > 0:
+                        return round(rec / (1024**3), 2), None
+        except Exception:
+            pass
+        return None, None
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         dev = _detect_device()
@@ -588,6 +620,7 @@ def create_app() -> FastAPI:
             except Exception:
                 gpu_name = "CUDA GPU"
                 amp_dtype = "fp16"
+        vram_total_gb, vram_free_gb = _detect_gpu_vram_gb()
         return {
             "status": "ok",
             "mode": "real-ml" if (TORCH_AVAILABLE and XARRAY_AVAILABLE) else "ui-sandbox",
@@ -597,6 +630,8 @@ def create_app() -> FastAPI:
             "xarray_available": XARRAY_AVAILABLE,
             "device": dev,
             "gpu_name": gpu_name,
+            "gpu_vram_total_gb": vram_total_gb,
+            "gpu_vram_free_gb": vram_free_gb,
             "amp_dtype": amp_dtype,
         }
 
@@ -606,7 +641,16 @@ def create_app() -> FastAPI:
 
     @app.post("/api/graph/validate", response_model=ValidationResult)
     def api_validate(req: GraphRequest) -> ValidationResult:
-        return validate_and_infer(req.ir, req.dataset)
+        budget = req.vram_budget_gb
+        if budget is None:
+            budget, _ = _detect_gpu_vram_gb()
+        return validate_and_infer(
+            req.ir,
+            req.dataset,
+            batch_size=req.batch_size,
+            max_rollout_steps=req.max_rollout_steps,
+            vram_budget_gb=budget,
+        )
 
     @app.post("/api/graph/dry-run")
     def api_dry_run(req: GraphRequest) -> dict[str, Any]:

@@ -203,6 +203,12 @@ export interface ValidationResult {
   total_params: number;
   flops_per_sample: number;
   estimated_vram_gb: number;
+  estimated_vram_batch_size?: number;
+  estimated_rollout_vram_gb?: number;
+  estimated_rollout_min_vram_gb?: number;
+  estimated_max_rollout_steps?: number;
+  vram_budget_gb?: number;
+  vram_budget_detected?: boolean;
   estimated_t4_epoch_sec: number;
   ln_style: 'pre' | 'post' | 'mixed' | 'none';
   head_mode: string;
@@ -232,6 +238,8 @@ export interface HealthInfo {
   xarray_available?: boolean;
   device?: string;
   gpu_name?: string | null;
+  gpu_vram_total_gb?: number | null;
+  gpu_vram_free_gb?: number | null;
   amp_dtype?: string;
 }
 
