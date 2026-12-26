@@ -1,0 +1,463 @@
+import type { SpatialDomain } from '../types/modelIr';
+
+export interface HandleDef {
+  id: string;
+  label?: string;
+}
+
+export interface ParamFieldDef {
+  key: string;
+  label: string;
+  type: 'number' | 'select' | 'boolean';
+  options?: { value: string | number; label: string }[];
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+export interface OpMeta {
+  op: string;
+  category: '入出力' | '空間変換' | '正規化' | '空間ミキサー' | 'チャネル変換' | '経路・合流' | 'コンテナ';
+  shortLabel: string;
+  domain: SpatialDomain | 'Any';
+  inputs: HandleDef[];
+  outputs: HandleDef[];
+  defaultParams: Record<string, string | number | boolean>;
+  paramFields: ParamFieldDef[];
+  allowInMacro?: boolean;
+  allowInSubgraph?: boolean;
+  description: string;
+}
+
+export const NODE_CATALOG: Record<string, OpMeta> = {
+  WeatherInput: {
+    op: 'WeatherInput',
+    category: '入出力',
+    shortLabel: 'WeatherInput',
+    domain: 'Grid',
+    inputs: [],
+    outputs: [
+      { id: 'x', label: 'x' },
+      { id: 'prog_last', label: 'prog_last' },
+    ],
+    defaultParams: { history_steps: 2, static: true, forcing: true },
+    paramFields: [],
+    allowInMacro: true,
+    allowInSubgraph: false,
+    description: '予報変数・静的場・既知強制力を結合して出力します。',
+  },
+  ForecastHead: {
+    op: 'ForecastHead',
+    category: '入出力',
+    shortLabel: 'ForecastHead',
+    domain: 'Grid',
+    inputs: [
+      { id: 'delta', label: 'delta' },
+      { id: 'base', label: 'base' },
+    ],
+    outputs: [],
+    defaultParams: { mode: 'residual_diff_norm' },
+    paramFields: [
+      {
+        key: 'mode',
+        label: '予測ヘッド形式',
+        type: 'select',
+        options: [
+          { value: 'residual_diff_norm', label: 'residual_diff_norm（推奨）' },
+          { value: 'residual_raw', label: 'residual（生差分加算）' },
+          { value: 'direct', label: 'direct（直接予測）' },
+        ],
+      },
+    ],
+    allowInMacro: true,
+    allowInSubgraph: false,
+    description: '差分の標準化スケールで残差加算、または直接 x_{t+1} を出力します。',
+  },
+  Input: {
+    op: 'Input',
+    category: '入出力',
+    shortLabel: 'Input',
+    domain: 'Any',
+    inputs: [],
+    outputs: [{ id: 'out' }],
+    defaultParams: { port: 'in' },
+    paramFields: [],
+    allowInMacro: false,
+    allowInSubgraph: false,
+    description: 'サブグラフ入力ポート。',
+  },
+  Output: {
+    op: 'Output',
+    category: '入出力',
+    shortLabel: 'Output',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [],
+    defaultParams: { port: 'out' },
+    paramFields: [],
+    allowInMacro: false,
+    allowInSubgraph: false,
+    description: 'サブグラフ出力ポート。',
+  },
+  Subgraph: {
+    op: 'Subgraph',
+    category: 'コンテナ',
+    shortLabel: 'Subgraph',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { ref: '' },
+    paramFields: [],
+    allowInMacro: false,
+    allowInSubgraph: false,
+    description: 'ダブルクリックで内部 DAG を編集できます。',
+  },
+  RepeatBlock: {
+    op: 'RepeatBlock',
+    category: 'コンテナ',
+    shortLabel: 'RepeatBlock',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { ref: '', repeat: 4, share_weights: false },
+    paramFields: [
+      { key: 'repeat', label: '繰り返し回数 (N)', type: 'number', min: 1, max: 12, step: 1 },
+      { key: 'share_weights', label: '重み共有 (Weight Sharing)', type: 'boolean' },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: false,
+    description: 'サブグラフを N 回積層します。「Repeat展開」で個別編集も可能です。',
+  },
+  PatchEmbed: {
+    op: 'PatchEmbed',
+    category: '空間変換',
+    shortLabel: 'PatchEmbed',
+    domain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { patch_size: 2, embed_dim: 128, pos_embed: 'sin2d' },
+    paramFields: [
+      {
+        key: 'patch_size',
+        label: 'パッチサイズ',
+        type: 'select',
+        options: [
+          { value: 2, label: '2×2（64×32推奨）' },
+          { value: 4, label: '4×4（128×64推奨）' },
+          { value: 8, label: '8×8（240×121推奨）' },
+          { value: 16, label: '16×16（超軽量）' },
+        ],
+      },
+      { key: 'embed_dim', label: '埋め込み次元 D', type: 'number', min: 32, max: 512, step: 32 },
+      {
+        key: 'pos_embed',
+        label: '位置エンコーディング',
+        type: 'select',
+        options: [
+          { value: 'sin2d', label: 'sin2d（固定2D）' },
+          { value: 'learned', label: 'learned（学習）' },
+          { value: 'none', label: 'なし' },
+        ],
+      },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '緯度経度格子をパッチトークン列 [B, N, D] へ変換します（奇数緯度は自動パディング）。',
+  },
+  Unpatchify: {
+    op: 'Unpatchify',
+    category: '空間変換',
+    shortLabel: 'Unpatchify',
+    domain: 'Tokens',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { patch_size: 2, out_dim: 64 },
+    paramFields: [
+      {
+        key: 'patch_size',
+        label: 'パッチサイズ',
+        type: 'select',
+        options: [
+          { value: 2, label: '2×2' },
+          { value: 4, label: '4×4' },
+          { value: 8, label: '8×8' },
+          { value: 16, label: '16×16' },
+        ],
+      },
+      { key: 'out_dim', label: '出力チャネル D', type: 'number', min: 16, max: 256, step: 16 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'トークン列を元の解像度格子 [B, Lat, Lon, D] に復元します（パディング分を自動クロップ）。',
+  },
+  GridDownsample: {
+    op: 'GridDownsample',
+    category: '空間変換',
+    shortLabel: 'GridDownsample',
+    domain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { scale: 2, out_dim: 128 },
+    paramFields: [
+      { key: 'scale', label: '縮小倍率', type: 'select', options: [{ value: 2, label: '÷2' }] },
+      { key: 'out_dim', label: '出力チャネル D', type: 'number', min: 32, max: 512, step: 32 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'Stride 畳み込みで空間解像度を半分に圧縮します。',
+  },
+  GridUpsample: {
+    op: 'GridUpsample',
+    category: '空間変換',
+    shortLabel: 'GridUpsample',
+    domain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { scale: 2, out_dim: 64 },
+    paramFields: [
+      { key: 'scale', label: '拡大倍率', type: 'select', options: [{ value: 2, label: '×2' }] },
+      { key: 'out_dim', label: '出力チャネル D', type: 'number', min: 16, max: 256, step: 16 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'Bilinear 補間と線形射影で格子を拡大します。',
+  },
+  LayerNorm: {
+    op: 'LayerNorm',
+    category: '正規化',
+    shortLabel: 'LayerNorm',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { eps: 1e-5 },
+    paramFields: [{ key: 'eps', label: 'epsilon', type: 'number', min: 1e-7, max: 1e-3, step: 1e-5 }],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'Channel-Last の末尾次元 D を正規化（全ドメイン共通）。',
+  },
+  RMSNorm: {
+    op: 'RMSNorm',
+    category: '正規化',
+    shortLabel: 'RMSNorm',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { eps: 1e-6 },
+    paramFields: [{ key: 'eps', label: 'epsilon', type: 'number', min: 1e-7, max: 1e-3, step: 1e-6 }],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '平均引きを省いた軽量・高速な正規化層。',
+  },
+  GroupNorm: {
+    op: 'GroupNorm',
+    category: '正規化',
+    shortLabel: 'GroupNorm',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { groups: 8 },
+    paramFields: [{ key: 'groups', label: 'groups', type: 'number', min: 1, max: 32, step: 1 }],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: 'チャネルをグループ分けして正規化します。',
+  },
+  MultiHeadSelfAttention: {
+    op: 'MultiHeadSelfAttention',
+    category: '空間ミキサー',
+    shortLabel: 'MultiHeadAttn',
+    domain: 'Tokens',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { heads: 4, dropout: 0.0 },
+    paramFields: [
+      { key: 'heads', label: 'Attention Heads', type: 'number', min: 1, max: 16, step: 1 },
+      { key: 'dropout', label: 'Dropout', type: 'number', min: 0, max: 0.4, step: 0.05 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '全パッチ間の大域相関を計算する Self-Attention（SDPA）。',
+  },
+  CircularConv2d: {
+    op: 'CircularConv2d',
+    category: '空間ミキサー',
+    shortLabel: 'CircularConv2d',
+    domain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { kernel_size: 3, out_dim: 128, pad_mode: 'spherical' },
+    paramFields: [
+      {
+        key: 'pad_mode',
+        label: '境界パディング',
+        type: 'select',
+        options: [
+          { value: 'spherical', label: 'spherical（極越え反転）' },
+          { value: 'cylindrical', label: 'cylindrical（経度周期）' },
+          { value: 'zero', label: 'zero（継ぎ目発生）' },
+        ],
+      },
+      {
+        key: 'kernel_size',
+        label: 'カーネルサイズ',
+        type: 'select',
+        options: [
+          { value: 3, label: '3×3' },
+          { value: 5, label: '5×5' },
+        ],
+      },
+      { key: 'out_dim', label: '出力チャネル D', type: 'number', min: 16, max: 512, step: 16 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '球面境界条件に対応した 2D 畳み込み層。',
+  },
+  SpectralConv2d: {
+    op: 'SpectralConv2d',
+    category: '空間ミキサー',
+    shortLabel: 'SpectralConv2d',
+    domain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { modes_lat: 12, modes_lon: 20, hidden_dim: 128 },
+    paramFields: [
+      { key: 'modes_lat', label: '緯度波数モード', type: 'number', min: 4, max: 32, step: 2 },
+      { key: 'modes_lon', label: '経度波数モード', type: 'number', min: 4, max: 32, step: 2 },
+      { key: 'hidden_dim', label: '隠れ次元', type: 'number', min: 32, max: 256, step: 32 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '2D FFT 空間で全地球の波数成分を混合（AFNO/FNO 系）。',
+  },
+  MLP: {
+    op: 'MLP',
+    category: 'チャネル変換',
+    shortLabel: 'MLP',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { ratio: 4, act: 'gelu', out_dim: 128 },
+    paramFields: [
+      { key: 'ratio', label: '拡張倍率', type: 'number', min: 1, max: 6, step: 0.5 },
+      {
+        key: 'act',
+        label: '活性化関数',
+        type: 'select',
+        options: [
+          { value: 'gelu', label: 'GELU' },
+          { value: 'silu', label: 'SiLU' },
+          { value: 'swiglu', label: 'SwiGLU' },
+        ],
+      },
+      { key: 'out_dim', label: '出力次元 D', type: 'number', min: 16, max: 512, step: 16 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '点ごとのチャネル MLP（Grid / Tokens 共通）。',
+  },
+  Linear: {
+    op: 'Linear',
+    category: 'チャネル変換',
+    shortLabel: 'Linear',
+    domain: 'Any',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { out_dim: 128 },
+    paramFields: [{ key: 'out_dim', label: '出力次元 D', type: 'number', min: 16, max: 512, step: 16 }],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '末尾チャネル次元の線形射影。',
+  },
+  Add: {
+    op: 'Add',
+    category: '経路・合流',
+    shortLabel: 'Add',
+    domain: 'Any',
+    inputs: [
+      { id: 'a', label: 'a' },
+      { id: 'b', label: 'b' },
+    ],
+    outputs: [{ id: 'out' }],
+    defaultParams: {},
+    paramFields: [],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '残差接続（要素ごとの加算 a + b）。',
+  },
+  LayerScaleAdd: {
+    op: 'LayerScaleAdd',
+    category: '経路・合流',
+    shortLabel: 'LayerScaleAdd',
+    domain: 'Any',
+    inputs: [
+      { id: 'a', label: 'a' },
+      { id: 'b', label: 'b' },
+    ],
+    outputs: [{ id: 'out' }],
+    defaultParams: { init_value: 0.01 },
+    paramFields: [{ key: 'init_value', label: '初期スケール γ', type: 'number', min: 0.0001, max: 1, step: 0.01 }],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '学習可能係数 γ 付きの残差加算（a + γ * b）。',
+  },
+  Concat: {
+    op: 'Concat',
+    category: '経路・合流',
+    shortLabel: 'Concat',
+    domain: 'Any',
+    inputs: [
+      { id: 'a', label: 'a' },
+      { id: 'b', label: 'b' },
+    ],
+    outputs: [{ id: 'out' }],
+    defaultParams: {},
+    paramFields: [],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '末尾チャネル方向にテンソルを連結します。',
+  },
+};
+
+export const PALETTE_CATEGORIES: Array<OpMeta['category']> = [
+  '正規化',
+  '空間ミキサー',
+  'チャネル変換',
+  '経路・合流',
+  '空間変換',
+];
+
+export function formatParamSummary(op: string, params: Record<string, string | number | boolean>): string {
+  switch (op) {
+    case 'PatchEmbed':
+      return `${params.patch_size ?? 2}×${params.patch_size ?? 2} · D=${params.embed_dim ?? 128} · ${params.pos_embed ?? 'sin2d'}`;
+    case 'Unpatchify':
+      return `${params.patch_size ?? 2}×${params.patch_size ?? 2} → D=${params.out_dim ?? 64}`;
+    case 'MultiHeadSelfAttention':
+      return `heads=${params.heads ?? 4} · drop=${params.dropout ?? 0}`;
+    case 'CircularConv2d':
+      return `k=${params.kernel_size ?? 3} · D=${params.out_dim ?? 128} · ${params.pad_mode ?? 'spherical'}`;
+    case 'SpectralConv2d':
+      return `modes=${params.modes_lat ?? 12}×${params.modes_lon ?? 20}`;
+    case 'MLP':
+      return `×${params.ratio ?? 4} · ${String(params.act ?? 'gelu').toUpperCase()}`;
+    case 'Linear':
+      return `→ D=${params.out_dim ?? 128}`;
+    case 'GridDownsample':
+      return `÷${params.scale ?? 2} · D=${params.out_dim ?? 128}`;
+    case 'GridUpsample':
+      return `×${params.scale ?? 2} · D=${params.out_dim ?? 64}`;
+    case 'RepeatBlock':
+      return `${params.ref} · ×${params.repeat ?? 4}${params.share_weights ? ' (共有)' : ''}`;
+    case 'Subgraph':
+      return `ref: ${params.ref}`;
+    case 'ForecastHead':
+      return String(params.mode ?? 'residual_diff_norm');
+    case 'WeatherInput':
+      return `hist=${params.history_steps ?? 2}`;
+    case 'LayerScaleAdd':
+      return `γ₀=${params.init_value ?? 0.01}`;
+    case 'GroupNorm':
+      return `groups=${params.groups ?? 8}`;
+    default:
+      return '';
+  }
+}

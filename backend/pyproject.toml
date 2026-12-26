@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weather-toy"
+version = "0.2.0"
+description = "AtmosToy Studio: Educational GUI sandbox for lightweight global (64x32 / 128x64 / 240x121) AI weather models."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "AtmosToy Studio Contributors" }]
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "pydantic>=2.6",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch>=2.2",
+    "numpy>=1.24",
+    "zarr>=2.17,<3; python_version < '3.11'",
+    "zarr>=2.17; python_version >= '3.11' and python_version < '3.14'",
+    "zarr>=3.0; python_version >= '3.14'",
+    "gcsfs>=2024.2",
+    "fsspec",
+    "aiohttp",
+    "numcodecs",
+]
+
+[project.scripts]
+weather-toy = "weather_toy.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["weather_toy*"]
+
+[tool.setuptools.package-data]
+weather_toy = ["presets/*.json"]

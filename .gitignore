@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+*.local
+
+# Runtime workspace / downloaded datasets
+backend/workspace/
+workspace/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
