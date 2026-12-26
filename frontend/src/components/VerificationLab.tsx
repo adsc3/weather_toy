@@ -68,6 +68,7 @@ export function VerificationLab({
   const [spatialLead, setSpatialLead] = useState<number>(72);
   const [diffBaseId, setDiffBaseId] = useState<string | null>(null);
   const [rerunning, setRerunning] = useState(false);
+  const [inspectorExpanded, setInspectorExpanded] = useState(false);
 
   const showToast = (msg: string) => {
     setActionToast(msg);
@@ -353,6 +354,23 @@ export function VerificationLab({
           </div>
         ) : varReport && activeVer ? (
           <>
+            {activeMeta && (
+              <RunExperimentInspector
+                key={activeMeta.run_id}
+                activeMeta={activeMeta}
+                expanded={inspectorExpanded}
+                onToggleExpanded={() => setInspectorExpanded((v) => !v)}
+                onRenameRun={handleRenameRun}
+                onSaveRunNote={handleSaveRunNote}
+                onLoadModelToEditor={onLoadModelToEditor}
+                onRestoreExperimentToTrain={onRestoreExperimentToTrain}
+              />
+            )}
+
+            {comparedMetas.length >= 2 && (
+              <RunComparisonDiffTable comparedMetas={comparedMetas} />
+            )}
+
             <VerificationScoreboard
               activeVer={activeVer}
               activeMeta={activeMeta}
@@ -370,21 +388,6 @@ export function VerificationLab({
               onChangeSpatialLead={setSpatialLead}
               onChangeDiffBaseId={setDiffBaseId}
             />
-
-            {activeMeta && (
-              <RunExperimentInspector
-                key={activeMeta.run_id}
-                activeMeta={activeMeta}
-                onRenameRun={handleRenameRun}
-                onSaveRunNote={handleSaveRunNote}
-                onLoadModelToEditor={onLoadModelToEditor}
-                onRestoreExperimentToTrain={onRestoreExperimentToTrain}
-              />
-            )}
-
-            {comparedMetas.length >= 2 && (
-              <RunComparisonDiffTable comparedMetas={comparedMetas} />
-            )}
 
             {activeRegional && (
               <VerificationChartsPanel

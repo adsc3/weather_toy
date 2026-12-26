@@ -1,4 +1,4 @@
-import { ArrowLeftRight } from 'lucide-react';
+import { ArrowLeftRight, Clock, Globe, Layers } from 'lucide-react';
 import type { ResolvedRegionalReport } from '../../engine/verificationDiff';
 import {
   REGION_OPTIONS,
@@ -52,6 +52,7 @@ export function VerificationScoreboard({
   onChangeDiffBaseId,
 }: VerificationScoreboardProps) {
   const activeRegionMeta = REGION_OPTIONS.find((r) => r.key === activeRegion) ?? REGION_OPTIONS[0];
+  const activeVarMeta = getWeatherVarMeta(targetVar);
 
   const lhList = activeRegional?.leadHours ?? activeVer.lead_hours;
   const idx24 = lhList.indexOf(24);
@@ -90,110 +91,152 @@ export function VerificationScoreboard({
       ? act72 - kpiBase.activity_ratio[baseIdx72]
       : null;
 
+  const useVarDropdown = activeVer.variables.length > 8;
+
   return (
     <>
-      {/* Unified Top Control Strip: Variable, Region, Lead Time, and Diff Baseline */}
+      {/* Unified Top Control Strip: Row 1 = Variable Selector, Row 2 = Region, Lead Time, and Diff Baseline */}
       <div className="verify-control-strip" id="verify-control-strip">
-        <div className="verify-ctrl-group">
-          <span className="verify-ctrl-label">要素</span>
-          {activeVer.variables.length > 1 ? (
-            <div className="seg-group">
-              {activeVer.variables.map((v) => {
-                const meta = getWeatherVarMeta(v);
-                return (
-                  <button
-                    key={v}
-                    type="button"
-                    className={`seg-btn mono ${targetVar === v ? 'active' : ''}`}
-                    style={{ padding: '2px 8px', fontSize: 10.5 }}
-                    title={`${meta.name} (${meta.unit})`}
-                    onClick={() => onChangeTargetVar(v)}
-                  >
-                    {v}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <span className="sev-badge sev-info mono" style={{ fontSize: 10.5 }}>
-              {targetVar} ({varReport.unit})
+        <div className="verify-ctrl-row verify-ctrl-row-primary">
+          <div className="verify-ctrl-group" style={{ flex: 1 }}>
+            <span className="verify-ctrl-label primary">
+              <Layers size={14} />
+              検証要素
             </span>
+            {activeVer.variables.length === 1 ? (
+              <span className="verify-pill-btn var active mono" style={{ cursor: 'default' }}>
+                {targetVar}
+              </span>
+            ) : useVarDropdown ? (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <select
+                  id="verify-main-var-select"
+                  className="select mono verify-var-select-lg"
+                  value={targetVar}
+                  title="検証対象の気象要素を選択"
+                  onChange={(e) => onChangeTargetVar(e.target.value)}
+                >
+                  {activeVer.variables.map((v) => {
+                    const meta = getWeatherVarMeta(v);
+                    return (
+                      <option key={v} value={v}>
+                        {v} — {meta.name} ({meta.unit})
+                      </option>
+                    );
+                  })}
+                </select>
+                <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                  全 {activeVer.variables.length} 要素
+                </span>
+              </div>
+            ) : (
+              <div className="verify-pill-group" role="tablist" aria-label="検証要素">
+                {activeVer.variables.map((v) => {
+                  const meta = getWeatherVarMeta(v);
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      role="tab"
+                      aria-selected={targetVar === v}
+                      className={`verify-pill-btn var mono ${targetVar === v ? 'active' : ''}`}
+                      title={`${meta.name} (${meta.unit})`}
+                      onClick={() => onChangeTargetVar(v)}
+                    >
+                      {v}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          {!useVarDropdown && (
+            <div className="verify-active-var-caption">
+              <strong>{activeVarMeta.name}</strong>
+              <span className="mono">({varReport.unit})</span>
+            </div>
           )}
         </div>
 
-        <div className="verify-ctrl-group">
-          <span className="verify-ctrl-label">領域</span>
-          <div className="seg-group" id="verify-region-seg">
-            {REGION_OPTIONS.map((reg) => (
-              <button
-                key={reg.key}
-                id={`verify-region-${reg.key}`}
-                type="button"
-                className={`seg-btn ${activeRegion === reg.key ? 'active' : ''}`}
-                style={{ padding: '2px 7px', fontSize: 10.5 }}
-                title={reg.label}
-                onClick={() => onChangeActiveRegion(reg.key)}
-              >
-                {reg.shortLabel}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="verify-ctrl-group">
-          <span className="verify-ctrl-label">リード</span>
-          <div className="seg-group">
-            {activeVer.headline_hours.map((h) => (
-              <button
-                key={h}
-                type="button"
-                className={`seg-btn mono ${spatialLead === h ? 'active' : ''}`}
-                style={{ padding: '2px 7px', fontSize: 10.5 }}
-                onClick={() => onChangeSpatialLead(h)}
-              >
-                +{h}h
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {hasCompare && effectiveDiffBase && (
+        <div className="verify-ctrl-row verify-ctrl-row-secondary">
           <div className="verify-ctrl-group">
-            <span className="verify-ctrl-label">差分基準</span>
-            <select
-              id="verify-diff-base-select"
-              className="select mono"
-              style={{ width: 'auto', maxWidth: 185, fontSize: 10.5, padding: '2px 6px' }}
-              value={effectiveDiffBase.id}
-              title="差分計算 (対象 − 基準) の基準 Run を選択"
-              onChange={(e) => onChangeDiffBaseId(e.target.value)}
-            >
-              {allComparedRuns.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {runChartLabel(r.meta)}
-                </option>
+            <span className="verify-ctrl-label">
+              <Globe size={13} />
+              評価領域
+            </span>
+            <div className="verify-pill-group" id="verify-region-seg">
+              {REGION_OPTIONS.map((reg) => (
+                <button
+                  key={reg.key}
+                  id={`verify-region-${reg.key}`}
+                  type="button"
+                  className={`verify-pill-btn region ${activeRegion === reg.key ? 'active' : ''}`}
+                  title={reg.label}
+                  onClick={() => onChangeActiveRegion(reg.key)}
+                >
+                  {reg.shortLabel}
+                </button>
               ))}
-            </select>
-            {allComparedRuns.length === 2 && (
-              <button
-                id="btn-swap-diff-base"
-                type="button"
-                className="btn btn-sm"
-                style={{ padding: '2px 6px' }}
-                title="基準 Run と対象 Run を入れ替え"
-                onClick={() => {
-                  const nextBase =
-                    effectiveDiffBase.id === allComparedRuns[0].id
-                      ? allComparedRuns[1].id
-                      : allComparedRuns[0].id;
-                  onChangeDiffBaseId(nextBase);
-                }}
-              >
-                <ArrowLeftRight size={11} />
-              </button>
-            )}
+            </div>
           </div>
-        )}
+
+          <div className="verify-ctrl-group">
+            <span className="verify-ctrl-label">
+              <Clock size={13} />
+              リード
+            </span>
+            <div className="verify-pill-group">
+              {activeVer.headline_hours.map((h) => (
+                <button
+                  key={h}
+                  type="button"
+                  className={`verify-pill-btn lead mono ${spatialLead === h ? 'active' : ''}`}
+                  onClick={() => onChangeSpatialLead(h)}
+                >
+                  +{h}h
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {hasCompare && effectiveDiffBase && (
+            <div className="verify-ctrl-group">
+              <span className="verify-ctrl-label">差分基準</span>
+              <select
+                id="verify-diff-base-select"
+                className="select mono"
+                style={{ width: 'auto', maxWidth: 210, fontSize: 12, padding: '4px 8px' }}
+                value={effectiveDiffBase.id}
+                title="差分計算 (対象 − 基準) の基準 Run を選択"
+                onChange={(e) => onChangeDiffBaseId(e.target.value)}
+              >
+                {allComparedRuns.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {runChartLabel(r.meta)}
+                  </option>
+                ))}
+              </select>
+              {allComparedRuns.length === 2 && (
+                <button
+                  id="btn-swap-diff-base"
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ padding: '4px 8px' }}
+                  title="基準 Run と対象 Run を入れ替え"
+                  onClick={() => {
+                    const nextBase =
+                      effectiveDiffBase.id === allComparedRuns[0].id
+                        ? allComparedRuns[1].id
+                        : allComparedRuns[0].id;
+                    onChangeDiffBaseId(nextBase);
+                  }}
+                >
+                  <ArrowLeftRight size={12} />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {activeRegion !== 'global' && activeRegional?.isPartialFallback && (

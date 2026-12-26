@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Pencil, RotateCcw, Sliders, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Pencil, RotateCcw, Sliders, X } from 'lucide-react';
 import {
   buildLRChartSeriesPoints,
   formatLRCompact,
@@ -19,6 +19,8 @@ import { formatFeaturesList, runDisplayName } from './verifyUtils';
 
 interface RunExperimentInspectorProps {
   activeMeta: SavedRunMeta;
+  expanded: boolean;
+  onToggleExpanded: () => void;
   onRenameRun: (runId: string, nextName: string) => Promise<boolean>;
   onSaveRunNote: (runId: string, note: string) => Promise<boolean>;
   onLoadModelToEditor: (ir: ModelIR) => void;
@@ -27,6 +29,8 @@ interface RunExperimentInspectorProps {
 
 export function RunExperimentInspector({
   activeMeta,
+  expanded,
+  onToggleExpanded,
   onRenameRun,
   onSaveRunNote,
   onLoadModelToEditor,
@@ -73,62 +77,87 @@ export function RunExperimentInspector({
 
   return (
     <section className="surface-panel" id="run-inspector-panel">
-      <div className="panel-header">
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <h2>
-            Run 実験設定インスペクタ —{' '}
-            <span className="mono">{runDisplayName(activeMeta)}</span>
-          </h2>
-          <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
-            ({activeMeta.run_name ? `${activeMeta.model_name} · ` : ''}{activeMeta.run_id})
-          </span>
-          {editingName ? (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-              <input
-                type="text"
-                className="input"
-                style={{ fontSize: 11, padding: '2px 6px', width: 170 }}
-                placeholder={`実験名（空欄で ${activeMeta.model_name}）`}
-                value={editingNameVal}
-                autoFocus
-                onChange={(e) => setEditingNameVal(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleRenameSubmit();
-                  else if (e.key === 'Escape') setEditingName(false);
-                }}
-              />
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                style={{ padding: '2px 6px' }}
-                onClick={handleRenameSubmit}
-              >
-                <Check size={11} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                style={{ padding: '2px 4px' }}
-                onClick={() => setEditingName(false)}
-              >
-                <X size={11} />
-              </button>
+      <div
+        className="panel-header run-inspector-header"
+        style={{
+          cursor: 'pointer',
+          borderBottom: expanded ? undefined : 'none',
+          gap: 10,
+          alignItems: 'center',
+        }}
+        onClick={onToggleExpanded}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: 1, minWidth: 0 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', color: 'var(--ink-secondary)' }}>
+              {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
             </span>
-          ) : (
-            <button
-              type="button"
-              className="btn-icon-subtle"
-              title="実験名を変更"
-              onClick={() => {
-                setEditingNameVal(activeMeta.run_name ?? '');
-                setEditingName(true);
-              }}
-            >
-              <Pencil size={11} />
-            </button>
+            <h2>
+              Run 実験設定インスペクタ —{' '}
+              <span className="mono">{runDisplayName(activeMeta)}</span>
+            </h2>
+            <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
+              ({activeMeta.run_name ? `${activeMeta.model_name} · ` : ''}{activeMeta.run_id})
+            </span>
+            <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              {editingName ? (
+                <>
+                  <input
+                    type="text"
+                    className="input"
+                    style={{ fontSize: 11, padding: '2px 6px', width: 170 }}
+                    placeholder={`実験名（空欄で ${activeMeta.model_name}）`}
+                    value={editingNameVal}
+                    autoFocus
+                    onChange={(e) => setEditingNameVal(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleRenameSubmit();
+                      else if (e.key === 'Escape') setEditingName(false);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ padding: '2px 6px' }}
+                    onClick={handleRenameSubmit}
+                  >
+                    <Check size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ padding: '2px 4px' }}
+                    onClick={() => setEditingName(false)}
+                  >
+                    <X size={11} />
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-icon-subtle"
+                  title="実験名を変更"
+                  onClick={() => {
+                    setEditingNameVal(activeMeta.run_name ?? '');
+                    setEditingName(true);
+                  }}
+                >
+                  <Pencil size={11} />
+                </button>
+              )}
+            </span>
+          </div>
+          {!expanded && (
+            <span className="mono run-inspector-collapsed-meta">
+              {(activeMeta.total_params / 1e3).toFixed(0)}K params · {tc.epochs}ep · Loss: {lossLabel}
+              {activeMeta.run_note ? ` · メモ: ${activeMeta.run_note}` : ''}
+            </span>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        <div
+          style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', flexShrink: 0 }}
+          onClick={(e) => e.stopPropagation()}
+        >
           {activeMeta.ir && (
             <>
               <button
@@ -137,7 +166,7 @@ export function RunExperimentInspector({
                 onClick={() => onLoadModelToEditor(activeMeta.ir!)}
               >
                 <Sliders size={11} />
-                Model Editor へ読込
+                Editor へ読込
               </button>
               <button
                 type="button"
@@ -145,12 +174,21 @@ export function RunExperimentInspector({
                 onClick={() => onRestoreExperimentToTrain(activeMeta)}
               >
                 <RotateCcw size={11} />
-                Train へ全設定を復元
+                Train へ復元
               </button>
             </>
           )}
+          <button
+            id="btn-toggle-run-inspector"
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={onToggleExpanded}
+          >
+            {expanded ? '折りたたむ' : '設定・Loss推移を表示'}
+          </button>
         </div>
       </div>
+      {expanded && (
       <div className="surface-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div className="run-inspector-grid">
           {/* Column 1: Model Structure & Note */}
@@ -446,6 +484,7 @@ export function RunExperimentInspector({
           );
         })()}
       </div>
+      )}
     </section>
   );
 }

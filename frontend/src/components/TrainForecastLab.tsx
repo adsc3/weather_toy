@@ -2,12 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bookmark,
-  Brush,
   Database,
-  Eraser,
   Minus,
-  Pause,
-  Play,
   Plus,
   Sliders,
   Square,
@@ -24,14 +20,6 @@ import {
 import { applyRecommendedPatchSize } from '../engine/graphValidator';
 import { cloneIR } from '../engine/presets';
 import {
-  addFields,
-  computePerturbationDelta,
-  diffFields,
-  generateForecastField,
-  generateTruthField,
-  type Perturbation,
-} from '../engine/weatherSim';
-import {
   buildLossStageMarkers,
   countForcingChannels,
   countStaticChannels,
@@ -42,7 +30,6 @@ import {
   resolveForcingFeatures,
   resolveStaticFeatures,
   STATIC_FEATURE_OPTIONS,
-  computeFieldBounds,
   getWeatherVarMeta,
   summarizeLossConfig,
   type DatasetConfig,
@@ -71,7 +58,6 @@ import { HelpTip, TermTip } from './HelpTip';
 import { LossDesigner } from './LossDesigner';
 import { LineChart } from './MetricChart';
 import { TrainAdvancedSettings } from './TrainAdvancedSettings';
-import { WeatherMapCanvas } from './WeatherMapCanvas';
 
 interface TrainForecastLabProps {
   ir: ModelIR;
@@ -237,19 +223,11 @@ export function TrainForecastLab({
     []
   );
   const [metrics, setMetrics] = useState<LeadMetrics>(initialCalc.metrics);
-  const [activeProfile, setActiveProfile] = useState(initialCalc.profile);
   const [runA, setRunA] = useState<SavedRunSnapshot | null>(null);
 
-  // Quick Forecast / Butterfly viewer state
-  const [viewVar, setViewVar] = useState<string>(dataset.variables[0] ?? 'Z500');
-  const [leadHour, setLeadHour] = useState<number>(72);
-  const [playing, setPlaying] = useState<boolean>(false);
   const [chartTab, setChartTab] = useState<'rmse' | 'acc' | 'spec'>('rmse');
   const [lossLogScale, setLossLogScale] = useState<boolean>(false);
   const [lossViewMode, setLossViewMode] = useState<'both' | 'kstep' | '1step'>('both');
-  const [paintMode, setPaintMode] = useState<boolean>(false);
-  const [brushSign, setBrushSign] = useState<1 | -1>(1);
-  const [perturbations, setPerturbations] = useState<Perturbation[]>([]);
 
   const cleanupRef = useRef<(() => void) | null>(null);
   const didCheckActiveRef = useRef(false);
@@ -259,22 +237,10 @@ export function TrainForecastLab({
   }, [onRunCompleted]);
 
   useEffect(() => {
-    if (!dataset.variables.includes(viewVar)) setViewVar(dataset.variables[0] ?? 'Z500');
-  }, [dataset.variables, viewVar]);
-
-  useEffect(() => {
     return () => {
       cleanupRef.current?.();
     };
   }, []);
-
-  useEffect(() => {
-    if (!playing) return;
-    const t = window.setInterval(() => {
-      setLeadHour((h) => (h >= 120 ? 0 : h + 6));
-    }, 360);
-    return () => window.clearInterval(t);
-  }, [playing]);
 
   const startLocalFallback = () => {
     const spans = resolveEffectiveStageSpans(trainCfg);
@@ -289,7 +255,6 @@ export function TrainForecastLab({
       cur += 1;
       const prog = cur / total;
       const { metrics: m, profile } = buildLocalMetrics(validation, dataset, trainCfg, prog);
-      setActiveProfile(profile);
       setMetrics(m);
       setEpoch(cur);
       const activeSpan = spans.find((s) => s.start_ep <= cur - 1 && cur - 1 < s.end_ep) ?? spans[spans.length - 1];
@@ -517,14 +482,6 @@ export function TrainForecastLab({
     setActiveRunId(started.run_id);
     setRunModeLabel(started.mode);
     setStage(started.mode === 'real-pytorch' ? `モデル初期化 (${started.device ?? 'cpu'})` : '開始中...');
-    if (started.profile) {
-      setActiveProfile({
-        skillFactor: started.profile.skill_factor,
-        blurFactor: started.profile.blur_factor,
-        seamPenalty: started.profile.seam_penalty,
-        unstablePostLn: started.profile.unstable_post_ln,
-      });
-    }
     attachToStream(started.run_id, started.mode, 0, startLocalFallback);
   };
 
@@ -552,62 +509,16 @@ export function TrainForecastLab({
     });
   };
 
-  const varMeta = getWeatherVarMeta(viewVar);
-  const epProgress = Math.max(0.05, Math.min(1, (epoch || displayTotalEpochs) / Math.max(1, displayTotalEpochs)));
-
-  const truthField = useMemo(() => generateTruthField(varMeta.key, leadHour, 0), [varMeta.key, leadHour]);
-  const forecastCtrl = useMemo(
-    () =>
-      generateForecastField(
-        varMeta.key,
-        leadHour,
-        {
-          epochProgress: epProgress,
-          blurFactor: activeProfile.blurFactor,
-          seamPenalty: activeProfile.seamPenalty,
-          skillFactor: activeProfile.skillFactor,
-        },
-        0
-      ),
-    [varMeta.key, leadHour, epProgress, activeProfile]
-  );
-
-  const pertDelta = useMemo(
-    () => computePerturbationDelta(perturbations, leadHour, varMeta.key),
-    [perturbations, leadHour, varMeta.key]
-  );
-  const forecastDisplay = useMemo(
-    () => (perturbations.length > 0 ? addFields(forecastCtrl, pertDelta) : forecastCtrl),
-    [forecastCtrl, pertDelta, perturbations.length]
-  );
-  const thirdMapField = useMemo(
-    () => (perturbations.length > 0 ? pertDelta : diffFields(forecastCtrl, truthField)),
-    [forecastCtrl, truthField, pertDelta, perturbations.length]
-  );
-
   const idx72 = Math.min(11, metrics.model_rmse.length - 1);
   const rmse72 = metrics.model_rmse[idx72] ?? 0;
   const pers72 = metrics.persistence_rmse[idx72] ?? 1;
   const acc72 = metrics.model_acc[idx72] ?? 0;
   const marginPct = Math.round(((pers72 - rmse72) / pers72) * 100);
-  const mapPalette = varMeta.palette ?? 'geopotential';
-  const mapBounds = useMemo(() => {
-    if (varMeta.autoScale) {
-      return computeFieldBounds(truthField, varMeta.min, varMeta.max, mapPalette === 'diverging');
-    }
-    return { vmin: varMeta.min, vmax: varMeta.max, contourStep: varMeta.key === 'Z500' ? 60 : varMeta.key === 'MSLP' ? 8 : undefined };
-  }, [varMeta, truthField, mapPalette]);
-  const diffSpan = useMemo(() => {
-    if (varMeta.key === 'Z500') return 220;
-    if (varMeta.key === 'T850') return 9;
-    if (varMeta.key === 'MSLP') return 18;
-    if (varMeta.key === 'U500' || varMeta.key === 'V500') return 16;
-    return Math.max(1e-4, computeFieldBounds(thirdMapField, -1, 1, true).vmax);
-  }, [varMeta.key, thirdMapField]);
 
   const activeStaticKeys = resolveStaticFeatures(dataset);
   const activeForcingKeys = resolveForcingFeatures(dataset);
   const activeVars = selectedPack?.variables ?? dataset.variables;
+  const varMeta = getWeatherVarMeta(activeVars[0] ?? 'Z500');
   const activeStepHours = selectedPack?.config?.step_hours ?? dataset.step_hours ?? 6;
   const activeRes = getResolutionSpec(selectedPack?.resolution_key ?? dataset.resolution);
   const vitPatchDiag = validation.warnings.find(
@@ -1789,43 +1700,6 @@ export function TrainForecastLab({
                 height={188}
               />
             )}
-          </div>
-        </section>
-
-        {/* Quick Interactive Map Sandbox */}
-        <section className="surface-panel">
-          <div className="playback-bar">
-            <button id="btn-play-forecast" type="button" className="btn btn-sm btn-primary" onClick={() => setPlaying((p) => !p)}>
-              {playing ? <Pause size={12} /> : <Play size={12} />}
-              {playing ? '停止' : '再生'}
-            </button>
-            <span className="mono" style={{ fontSize: 12, fontWeight: 700, minWidth: 66 }}>
-              +{leadHour}h ({(leadHour / 24).toFixed(1)}d)
-            </span>
-            <input id="lead-hour-slider" type="range" className="range-input" style={{ flex: 1, minWidth: 120 }} min={0} max={120} step={6} value={leadHour} onChange={(e) => setLeadHour(Number(e.target.value))} />
-            <select className="select" style={{ width: 92 }} value={viewVar} onChange={(e) => setViewVar(e.target.value)}>
-              {dataset.variables.map((v) => <option key={v} value={v}>{v}</option>)}
-            </select>
-            <button id="btn-butterfly-paint" type="button" className={`btn btn-sm ${paintMode ? 'btn-teal' : ''}`} onClick={() => { setPaintMode((p) => !p); if (!paintMode) setLeadHour(0); }}>
-              <Brush size={12} />
-              簡易バタフライ実験
-            </button>
-            {paintMode && (
-              <>
-                <div className="seg-group" style={{ width: 112 }}>
-                  <button type="button" className={`seg-btn ${brushSign === 1 ? 'active' : ''}`} onClick={() => setBrushSign(1)}>+高</button>
-                  <button type="button" className={`seg-btn ${brushSign === -1 ? 'active' : ''}`} onClick={() => setBrushSign(-1)}>−低</button>
-                </div>
-                <button type="button" className="btn btn-sm" onClick={() => setPerturbations([])}><Eraser size={12} /></button>
-              </>
-            )}
-          </div>
-          <div className="surface-body" style={{ padding: 10 }}>
-            <div className="maps-grid">
-              <WeatherMapCanvas field={truthField} title={`基準場 (+${leadHour}h)`} subtitle={varMeta.key} unit={varMeta.unit} palette={mapPalette} vmin={mapBounds.vmin} vmax={mapBounds.vmax} contourStep={mapBounds.contourStep} />
-              <WeatherMapCanvas field={forecastDisplay} title={perturbations.length > 0 ? `摂動予測 (+${leadHour}h)` : `クイック予測プレビュー (+${leadHour}h)`} badge={paintMode ? 'クリックで摂動追加' : undefined} subtitle={paintMode ? undefined : ir.name} unit={varMeta.unit} palette={mapPalette} vmin={mapBounds.vmin} vmax={mapBounds.vmax} contourStep={mapBounds.contourStep} interactivePaint={paintMode} markers={perturbations} onPaint={(latDeg, lonDeg) => setPerturbations((prev) => [...prev, { latDeg, lonDeg, ampMeters: 160 * brushSign }])} />
-              <WeatherMapCanvas field={thirdMapField} title={perturbations.length > 0 ? `Perturbed − Control (+${leadHour}h)` : `誤差 (Pred − Truth)`} subtitle="保存モデルの事例検証は Tab 4 へ" unit={varMeta.unit} palette="diverging" vmin={-diffSpan} vmax={diffSpan} markers={perturbations.length > 0 ? perturbations : undefined} />
-            </div>
           </div>
         </section>
       </main>
