@@ -387,7 +387,7 @@ def _infer_single_op(
             return {}, 0, 0, errs
         if delta.domain != "Grid":
             errs.append(
-                f"[{scope}:{node.id}] ForecastHead は Grid 型を必要とします（現在: {delta.domain}）。"
+                f"[{scope}:{node.id}] ForecastHead は Grid 入力が必要です（現在: {delta.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
             )
             return {}, 0, 0, errs
         mode = str(p.get("mode", "residual_diff_norm"))
@@ -424,7 +424,7 @@ def _infer_single_op(
             return {"out": avail}, 0, 0, errs
         if a.domain != b.domain:
             errs.append(
-                f"[{scope}:{node.id}] {op} の入力ドメインが不一致です ({a.domain} vs {b.domain})。"
+                f"[{scope}:{node.id}] {op} の入力ドメインが不一致です ({a.domain} vs {b.domain})。PatchEmbed / Grid→Tokens または Unpatchify / Tokens→Grid で型を揃えてください。"
             )
             return {}, 0, 0, errs
         aligned_spatial = a.dims[:-1]
@@ -543,7 +543,9 @@ def _infer_single_op(
 
     if op == "GridDownsample":
         if inp.domain != "Grid":
-            errs.append(f"[{scope}:{node.id}] GridDownsample は Grid 入力が必要です。")
+            errs.append(
+                f"[{scope}:{node.id}] GridDownsample は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+            )
             return {}, 0, 0, errs
         scale = max(2, int(p.get("scale", 2)))
         out_dim = int(p.get("out_dim", d_in))
@@ -557,7 +559,9 @@ def _infer_single_op(
 
     if op == "GridUpsample":
         if inp.domain != "Grid":
-            errs.append(f"[{scope}:{node.id}] GridUpsample は Grid 入力が必要です。")
+            errs.append(
+                f"[{scope}:{node.id}] GridUpsample は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+            )
             return {}, 0, 0, errs
         scale = max(2, int(p.get("scale", 2)))
         out_dim = int(p.get("out_dim", d_in))
@@ -592,7 +596,7 @@ def _infer_single_op(
     if op == "MultiHeadSelfAttention":
         if inp.domain != "Tokens":
             errs.append(
-                f"[{scope}:{node.id}] MultiHeadSelfAttention は Tokens 入力が必要です（現在: {inp.domain}）。"
+                f"[{scope}:{node.id}] MultiHeadSelfAttention は Tokens 入力が必要です（現在: {inp.domain}）。手前に PatchEmbed または Grid→Tokens を挟んでください。"
             )
             return {}, 0, 0, errs
         heads = max(1, int(p.get("heads", 4)))
@@ -609,7 +613,7 @@ def _infer_single_op(
     if op == "CircularConv2d":
         if inp.domain != "Grid":
             errs.append(
-                f"[{scope}:{node.id}] CircularConv2d は Grid 入力が必要です（現在: {inp.domain}）。"
+                f"[{scope}:{node.id}] CircularConv2d は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
             )
             return {}, 0, 0, errs
         k = max(1, int(p.get("kernel_size", 3)))
@@ -627,7 +631,7 @@ def _infer_single_op(
     if op == "SpectralConv2d":
         if inp.domain not in ("Grid", "Spectral"):
             errs.append(
-                f"[{scope}:{node.id}] SpectralConv2d は Grid または Spectral 入力が必要です（現在: {inp.domain}）。"
+                f"[{scope}:{node.id}] SpectralConv2d は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
             )
             return {}, 0, 0, errs
         h, w = inp.dims[1], inp.dims[2]

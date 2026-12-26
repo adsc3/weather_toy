@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
-import { formatParamSummary, NODE_CATALOG } from '../engine/nodeCatalog';
+import { formatParamSummary, getOpDomains, NODE_CATALOG, type DomainKind } from '../engine/nodeCatalog';
 import type { GradHealth, SpatialDomain } from '../types/modelIr';
 
 export interface AtmosFlowNodeData extends Record<string, unknown> {
@@ -8,6 +8,7 @@ export interface AtmosFlowNodeData extends Record<string, unknown> {
   op: string;
   label: string;
   params: Record<string, string | number | boolean>;
+  inDomain?: SpatialDomain;
   outShapeLabel?: string;
   outDomain?: SpatialDomain;
   paramCount?: number;
@@ -24,12 +25,29 @@ function fmtShort(n?: number): string {
   return `${n}`;
 }
 
+function domainPortHint(dom: DomainKind): string {
+  if (dom === 'Grid') return 'Grid [B, Lat, Lon, D] (2D 格子)';
+  if (dom === 'Tokens') return 'Tokens [B, N, D] (1D トークン列)';
+  if (dom === 'Spectral') return 'Spectral [B, Lat, Lon, D]';
+  return 'Any (Grid / Tokens 両対応)';
+}
+
 export const FlowNode = memo(function FlowNode({ data, selected }: NodeProps) {
   const d = data as AtmosFlowNodeData;
   const meta = NODE_CATALOG[d.op];
   const inputs = meta?.inputs ?? [{ id: 'in' }];
   const outputs = meta?.outputs ?? [{ id: 'out' }];
-  const domain = d.outDomain ?? meta?.domain ?? 'Any';
+  const { inDomain: opIn, outDomain: opOut } = getOpDomains(d.op);
+  const effectiveIn: DomainKind = opIn !== 'Any' ? opIn : (d.inDomain ?? 'Any');
+  const effectiveOut: DomainKind = opOut !== 'Any' ? opOut : (d.outDomain ?? d.inDomain ?? 'Any');
+  const isTransition =
+    inputs.length > 0 &&
+    outputs.length > 0 &&
+    effectiveIn !== effectiveOut &&
+    effectiveIn !== 'Any' &&
+    effectiveOut !== 'Any';
+  const badgeDomain: DomainKind =
+    outputs.length > 0 ? effectiveOut : effectiveIn;
   const paramSummary = formatParamSummary(d.op, d.params);
   const statusClass = d.gradHealth === 'error' ? 'is-error' : d.gradHealth === 'warn' ? 'is-warn' : '';
   const containerClass = d.isContainer ? 'is-container' : '';
@@ -57,6 +75,8 @@ export const FlowNode = memo(function FlowNode({ data, selected }: NodeProps) {
               type="target"
               position={Position.Left}
               id={h.id}
+              className={`handle-${effectiveIn}`}
+              title={`入力 (${h.label ?? h.id}): ${domainPortHint(effectiveIn)}`}
               style={{ top: `${pct}%` }}
             />
             {inputs.length > 1 && h.label && (
@@ -80,6 +100,8 @@ export const FlowNode = memo(function FlowNode({ data, selected }: NodeProps) {
               type="source"
               position={Position.Right}
               id={h.id}
+              className={`handle-${effectiveOut}`}
+              title={`出力 (${h.label ?? h.id}): ${domainPortHint(effectiveOut)}`}
               style={{ top: `${pct}%` }}
             />
             {outputs.length > 1 && h.label && (
@@ -96,7 +118,27 @@ export const FlowNode = memo(function FlowNode({ data, selected }: NodeProps) {
 
       <div className="at-node-head">
         <span className="at-node-title" title={d.label}>{d.label}</span>
-        <span className={`domain-chip domain-${domain}`}>{domain}</span>
+        {isTransition ? (
+          <span
+            className="domain-transition"
+            title={`空間型を変換: ${effectiveIn} → ${effectiveOut}`}
+          >
+            <span className={`domain-glyph domain-glyph-${effectiveIn}`} />
+            <span style={{ color: `var(--dom-${effectiveIn.toLowerCase()})` }}>
+              {effectiveIn === 'Tokens' ? 'Tok' : effectiveIn}
+            </span>
+            <span style={{ color: 'var(--ink-muted)' }}>→</span>
+            <span className={`domain-glyph domain-glyph-${effectiveOut}`} />
+            <span style={{ color: `var(--dom-${effectiveOut.toLowerCase()})` }}>
+              {effectiveOut === 'Tokens' ? 'Tok' : effectiveOut}
+            </span>
+          </span>
+        ) : (
+          <span className={`domain-chip domain-${badgeDomain}`} title={domainPortHint(badgeDomain)}>
+            <span className={`domain-glyph domain-glyph-${badgeDomain}`} />
+            {badgeDomain}
+          </span>
+        )}
       </div>
 
       <div className="at-node-body">

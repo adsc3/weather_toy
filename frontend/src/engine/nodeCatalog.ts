@@ -15,11 +15,22 @@ export interface ParamFieldDef {
   step?: number;
 }
 
+export type DomainKind = SpatialDomain | 'Any';
+
+export const DOMAIN_EDGE_COLOR: Record<DomainKind, string> = {
+  Grid: '#0b66a3', // CUD / Okabe-Ito Blue
+  Tokens: '#b45d00', // CUD / Okabe-Ito Warm Orange
+  Spectral: '#8e3572', // CUD Reddish-Purple
+  Any: '#52657a', // Neutral Slate
+};
+
 export interface OpMeta {
   op: string;
   category: '入出力' | '空間変換' | '正規化' | '空間ミキサー' | 'チャネル変換' | '経路・合流' | 'コンテナ';
   shortLabel: string;
-  domain: SpatialDomain | 'Any';
+  domain: DomainKind;
+  inDomain?: DomainKind;
+  outDomain?: DomainKind;
   inputs: HandleDef[];
   outputs: HandleDef[];
   defaultParams: Record<string, string | number | boolean>;
@@ -27,6 +38,15 @@ export interface OpMeta {
   allowInMacro?: boolean;
   allowInSubgraph?: boolean;
   description: string;
+}
+
+export function getOpDomains(op: string): { inDomain: DomainKind; outDomain: DomainKind } {
+  const meta = NODE_CATALOG[op];
+  if (!meta) return { inDomain: 'Any', outDomain: 'Any' };
+  return {
+    inDomain: meta.inDomain ?? meta.domain,
+    outDomain: meta.outDomain ?? meta.domain,
+  };
 }
 
 export const NODE_CATALOG: Record<string, OpMeta> = {
@@ -44,7 +64,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     paramFields: [],
     allowInMacro: true,
     allowInSubgraph: false,
-    description: '予報変数・静的場・既知強制力を結合して出力します。',
+    description: '予報変数・静的場・既知強制力を結合して 2D 格子 (Grid) として出力します。',
   },
   ForecastHead: {
     op: 'ForecastHead',
@@ -71,7 +91,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: true,
     allowInSubgraph: false,
-    description: '差分の標準化スケールで残差加算、または直接 x_{t+1} を出力します。',
+    description: 'Grid 入力から差分の標準化スケールで残差加算、または直接 x_{t+1} を出力します。',
   },
   Input: {
     op: 'Input',
@@ -84,7 +104,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     paramFields: [],
     allowInMacro: false,
     allowInSubgraph: false,
-    description: 'サブグラフ入力ポート。',
+    description: 'サブグラフ入力ポート（親から渡される型をそのまま引き継ぎます）。',
   },
   Output: {
     op: 'Output',
@@ -133,6 +153,8 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     category: '空間変換',
     shortLabel: 'PatchEmbed',
     domain: 'Grid',
+    inDomain: 'Grid',
+    outDomain: 'Tokens',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
     defaultParams: { patch_size: 2, embed_dim: 128, pos_embed: 'sin2d' },
@@ -162,13 +184,15 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: '緯度経度格子をパッチトークン列 [B, N, D] へ変換します（奇数緯度は自動パディング）。',
+    description: 'Grid [B, H, W, D] をパッチ分割して Tokens [B, N, D] へ変換します（奇数緯度は自動パディング）。',
   },
   Unpatchify: {
     op: 'Unpatchify',
     category: '空間変換',
     shortLabel: 'Unpatchify',
     domain: 'Tokens',
+    inDomain: 'Tokens',
+    outDomain: 'Grid',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
     defaultParams: { patch_size: 2, out_dim: 64 },
@@ -188,13 +212,15 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: 'トークン列を元の解像度格子 [B, Lat, Lon, D] に復元します（パディング分を自動クロップ）。',
+    description: 'Tokens [B, N, D] を元の解像度 Grid [B, Lat, Lon, D] へ復元します（パディング分を自動クロップ）。',
   },
   GridToTokens: {
     op: 'GridToTokens',
     category: '空間変換',
     shortLabel: 'Grid→Tokens',
     domain: 'Grid',
+    inDomain: 'Grid',
+    outDomain: 'Tokens',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
     defaultParams: { pos_embed: 'sin2d' },
@@ -212,13 +238,15 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: 'パッチ分割なしで格子 [B, H, W, D] をトークン列 [B, H×W, D] へ Reshape 変換します。',
+    description: 'パッチ分割なしで Grid [B, H, W, D] を Tokens [B, H×W, D] へ純粋 Reshape 変換します。',
   },
   TokensToGrid: {
     op: 'TokensToGrid',
     category: '空間変換',
     shortLabel: 'Tokens→Grid',
     domain: 'Tokens',
+    inDomain: 'Tokens',
+    outDomain: 'Grid',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
     defaultParams: { scale_div: 'auto' },
@@ -238,7 +266,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: 'トークン列 [B, H×W, D] を 2D 格子 [B, H, W, D] へ純粋 Reshape 復元します。',
+    description: 'Tokens [B, H×W, D] を 2D Grid [B, H, W, D] へ純粋 Reshape 復元します。',
   },
   GridDownsample: {
     op: 'GridDownsample',

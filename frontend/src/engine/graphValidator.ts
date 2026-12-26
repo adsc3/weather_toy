@@ -152,7 +152,7 @@ function inferOp(
   if (op === 'ForecastHead') {
     const delta = inputs['delta'] ?? inputs['in'];
     if (!delta) return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] delta 入力が未接続です。`] };
-    if (delta.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です（現在: ${delta.domain}）。`] };
+    if (delta.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] ForecastHead は Grid 入力が必要です（現在: ${delta.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
     const mode = String(p.mode ?? 'residual_diff_norm');
     const base = inputs['base'];
     if (mode !== 'direct' && !base) {
@@ -186,7 +186,7 @@ function inferOp(
       return { outs: avail ? { out: avail } : {}, params: 0, flops: 0, errs };
     }
     if (a.domain !== b.domain) {
-      errs.push(`[${scope}:${node.id}] ドメイン不一致 (${a.domain} vs ${b.domain})`);
+      errs.push(`[${scope}:${node.id}] ドメイン不一致 (${a.domain} vs ${b.domain})。PatchEmbed / Grid→Tokens または Unpatchify / Tokens→Grid で型を揃えてください。`);
       return { outs: {}, params: 0, flops: 0, errs };
     }
     let alignedSpatial = a.dims.slice(0, -1);
@@ -299,7 +299,7 @@ function inferOp(
       return { outs: { out: fmt('Grid', [1, targetHW[0], targetHW[1], dIn]) }, params: 0, flops: 0, errs };
     }
     case 'GridDownsample': {
-      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です。`] };
+      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridDownsample は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
       const sc = Math.max(2, Number(p.scale ?? 2));
       const od = Number(p.out_dim ?? dIn);
       const h = Math.ceil(inp.dims[1] / sc);
@@ -307,7 +307,7 @@ function inferOp(
       return { outs: { out: fmt('Grid', [1, h, w, od]) }, params: sc * sc * dIn * od + od, flops: 2 * h * w * sc * sc * dIn * od, errs };
     }
     case 'GridUpsample': {
-      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です。`] };
+      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridUpsample は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
       const sc = Math.max(2, Number(p.scale ?? 2));
       const od = Number(p.out_dim ?? dIn);
       const h = Math.min(inp.dims[1] * sc, latSize);
@@ -330,14 +330,14 @@ function inferOp(
       return { outs: { out: inp }, params: 0, flops: 0, errs };
     }
     case 'MultiHeadSelfAttention': {
-      if (inp.domain !== 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Tokens 入力が必要です（現在: ${inp.domain}）。`] };
+      if (inp.domain !== 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] MultiHeadSelfAttention は Tokens 入力が必要です（現在: ${inp.domain}）。手前に PatchEmbed または Grid→Tokens を挟んでください。`] };
       const heads = Math.max(1, Number(p.heads ?? 4));
       if (dIn % heads !== 0) errs.push(`[${scope}:${node.id}] heads=${heads} が D=${dIn} を割り切れません。`);
       const nTok = inp.dims[1];
       return { outs: { out: inp }, params: 4 * dIn * dIn + 4 * dIn, flops: 2 * nTok * 4 * dIn * dIn + 4 * nTok * nTok * dIn, errs };
     }
     case 'CircularConv2d': {
-      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid 入力が必要です（現在: ${inp.domain}）。`] };
+      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] CircularConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
       const k = Math.max(1, Number(p.kernel_size ?? 3));
       const depthwise = Boolean(p.depthwise);
       const od = depthwise ? dIn : Number(p.out_dim ?? dIn);
@@ -346,7 +346,7 @@ function inferOp(
       return { outs: { out: fmt('Grid', [1, inp.dims[1], inp.dims[2], od]) }, params, flops, errs };
     }
     case 'SpectralConv2d': {
-      if (inp.domain === 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Grid または Spectral 入力が必要です。`] };
+      if (inp.domain === 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] SpectralConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
       const hidden = Math.max(16, Number(p.hidden_dim ?? dIn));
       const params = Math.max(2 * dIn * dIn, 2 * dIn * hidden);
       return { outs: { out: inp }, params, flops: 2 * inp.dims[1] * inp.dims[2] * dIn * dIn, errs };

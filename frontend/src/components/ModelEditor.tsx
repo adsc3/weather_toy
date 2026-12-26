@@ -27,6 +27,7 @@ import {
   FlaskConical,
   Folder,
   FolderOpen,
+  HelpCircle,
   LayoutGrid,
   Plus,
   Save,
@@ -41,7 +42,7 @@ import { codegenRemote, dryRunRemote } from '../api/client';
 import { buildFallbackPyTorchCode } from '../engine/codegen';
 import { applyRecommendedPatchSize, autoLayoutGraph, togglePrePostLN } from '../engine/graphValidator';
 import { buildModelFromWizard, type ModelSkeletonKind } from '../engine/modelTemplates';
-import { NODE_CATALOG, PALETTE_CATEGORIES } from '../engine/nodeCatalog';
+import { DOMAIN_EDGE_COLOR, getOpDomains, NODE_CATALOG, PALETTE_CATEGORIES } from '../engine/nodeCatalog';
 import { cloneIR } from '../engine/presets';
 import {
   getResolutionSpec,
@@ -126,6 +127,7 @@ function sameNodeData(a: AtmosFlowNodeData, b: AtmosFlowNodeData): boolean {
     a.nodeId !== b.nodeId ||
     a.op !== b.op ||
     a.label !== b.label ||
+    a.inDomain !== b.inDomain ||
     a.outShapeLabel !== b.outShapeLabel ||
     a.outDomain !== b.outDomain ||
     a.paramCount !== b.paramCount ||
@@ -149,11 +151,23 @@ function buildRfNodeData(
   n: NodeSpec,
   scope: string,
   nodeShapes: Record<string, Record<string, { label: string; domain: AtmosFlowNodeData['outDomain'] }>>,
+  edges: EdgeSpec[],
+  edgeShapes: Record<string, { label?: string; domain?: AtmosFlowNodeData['outDomain'] }>,
   validation: ValidationResult,
   onDrillDown: (targetRef: string) => void
 ): AtmosFlowNodeData {
   const shMap = nodeShapes[n.id] ?? {};
   const outSh = shMap.out ?? shMap.x ?? Object.values(shMap)[0];
+  let inDomain: AtmosFlowNodeData['inDomain'] = undefined;
+  for (const e of edges) {
+    if (e.target === n.id) {
+      const dom = edgeShapes[e.id]?.domain;
+      if (dom) {
+        inDomain = dom;
+        break;
+      }
+    }
+  }
   const diag = validation.node_diagnostics.find((d) => d.scope === scope && d.node_id === n.id);
   const isContainer = n.op === 'Subgraph' || n.op === 'RepeatBlock';
   const ref = typeof n.params.ref === 'string' ? n.params.ref : '';
@@ -168,6 +182,7 @@ function buildRfNodeData(
     op: n.op,
     label: n.label ?? n.op,
     params: n.params,
+    inDomain,
     outShapeLabel: outSh?.label,
     outDomain: outSh?.domain,
     paramCount,
@@ -178,14 +193,31 @@ function buildRfNodeData(
   };
 }
 
+function edgeDomainColor(domain?: string): string {
+  if (domain === 'Tokens') return DOMAIN_EDGE_COLOR.Tokens;
+  if (domain === 'Spectral') return DOMAIN_EDGE_COLOR.Spectral;
+  return DOMAIN_EDGE_COLOR.Grid;
+}
+
+function edgeDashArray(domain?: string): string | undefined {
+  if (domain === 'Tokens') return '6 3';
+  if (domain === 'Spectral') return '3 3';
+  return undefined;
+}
+
+function miniMapNodeColor(node: Node): string {
+  const dom = (node.data as AtmosFlowNodeData | undefined)?.outDomain;
+  return edgeDomainColor(dom);
+}
+
 function buildRfEdge(
   e: EdgeSpec,
   edgeShapes: Record<string, { label?: string; domain?: string }>,
   selected: boolean
 ): Edge {
   const sh = edgeShapes[e.id];
-  const color =
-    sh?.domain === 'Tokens' ? '#0e7c7b' : sh?.domain === 'Spectral' ? '#b4690e' : '#1565a8';
+  const color = edgeDomainColor(sh?.domain);
+  const strokeDasharray = edgeDashArray(sh?.domain);
   return {
     id: e.id,
     source: e.source,
@@ -202,7 +234,8 @@ function buildRfEdge(
     },
     style: {
       stroke: selected ? '#0f2233' : color,
-      strokeWidth: selected ? 2.5 : 1.75,
+      strokeWidth: selected ? 2.5 : 1.85,
+      ...(strokeDasharray ? { strokeDasharray } : {}),
     },
     labelBgPadding: [4, 2] as [number, number],
     labelBgBorderRadius: 3,
@@ -252,6 +285,7 @@ function ModelEditorInner({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showDomainGuide, setShowDomainGuide] = useState(false);
   const [modalMode, setModalMode] = useState<'none' | 'code' | 'json' | 'new_model'>('none');
   const [codeContent, setCodeContent] = useState<string>('');
   const [codeFilename, setCodeFilename] = useState<string>('model.py');
@@ -364,12 +398,15 @@ function ModelEditorInner({
     const nodeShapes = activeSubgraph
       ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
       : validation.macro_node_shapes;
+    const edgeShapes = activeSubgraph
+      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+      : validation.macro_edge_shapes;
     return currentGraph.nodes.map((n) => ({
       id: n.id,
       type: 'atmosNode',
       position: { x: n.ui.x, y: n.ui.y },
       selected: false,
-      data: buildRfNodeData(n, scope, nodeShapes, validation, handleDrillDown),
+      data: buildRfNodeData(n, scope, nodeShapes, currentGraph.edges, edgeShapes, validation, handleDrillDown),
     }));
   });
 
@@ -396,7 +433,7 @@ function ModelEditorInner({
         type: 'atmosNode',
         position: { x: n.ui.x, y: n.ui.y },
         selected: false,
-        data: buildRfNodeData(n, scope, nodeShapes, validation, handleDrillDown),
+        data: buildRfNodeData(n, scope, nodeShapes, currentGraph.edges, edgeShapes, validation, handleDrillDown),
       }))
     );
     setRfEdges(currentGraph.edges.map((e) => buildRfEdge(e, edgeShapes, false)));
@@ -408,13 +445,24 @@ function ModelEditorInner({
     const nodeShapes = activeSubgraph
       ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
       : validation.macro_node_shapes;
+    const edgeShapes = activeSubgraph
+      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+      : validation.macro_edge_shapes;
 
     setRfNodes((prev) => {
       const prevMap = new Map(prev.map((pn) => [pn.id, pn]));
       let changed = prev.length !== currentGraph.nodes.length;
       const next = currentGraph.nodes.map((n, idx) => {
         const existing = prevMap.get(n.id);
-        const nextData = buildRfNodeData(n, scope, nodeShapes, validation, handleDrillDown);
+        const nextData = buildRfNodeData(
+          n,
+          scope,
+          nodeShapes,
+          currentGraph.edges,
+          edgeShapes,
+          validation,
+          handleDrillDown
+        );
         if (!existing) {
           changed = true;
           return {
@@ -442,7 +490,7 @@ function ModelEditorInner({
       });
       return changed ? next : prev;
     });
-  }, [activeSubgraph, currentGraph.nodes, graphKey, handleDrillDown, selectedNodeId, validation]);
+  }, [activeSubgraph, currentGraph.edges, currentGraph.nodes, graphKey, handleDrillDown, selectedNodeId, validation]);
 
   // Merge IR / validation edge updates into rfEdges while preserving selection & references
   useEffect(() => {
@@ -457,10 +505,10 @@ function ModelEditorInner({
         const existing = prevMap.get(e.id);
         const isSelected = e.id === selectedEdgeId;
         const sh = edgeShapes[e.id];
-        const color =
-          sh?.domain === 'Tokens' ? '#0e7c7b' : sh?.domain === 'Spectral' ? '#b4690e' : '#1565a8';
+        const color = edgeDomainColor(sh?.domain);
+        const strokeDasharray = edgeDashArray(sh?.domain);
         const stroke = isSelected ? '#0f2233' : color;
-        const strokeWidth = isSelected ? 2.5 : 1.75;
+        const strokeWidth = isSelected ? 2.5 : 1.85;
         if (
           existing &&
           existing.source === e.source &&
@@ -470,7 +518,8 @@ function ModelEditorInner({
           Boolean(existing.selected) === isSelected &&
           existing.label === sh?.label &&
           existing.style?.stroke === stroke &&
-          existing.style?.strokeWidth === strokeWidth
+          existing.style?.strokeWidth === strokeWidth &&
+          existing.style?.strokeDasharray === strokeDasharray
         ) {
           if (prev[idx]?.id !== e.id) changed = true;
           return existing;
@@ -1224,58 +1273,120 @@ function ModelEditorInner({
             </div>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0, overflowY: 'auto' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <h2 className="section-title">ノードパレット</h2>
-              <span style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
-                {activeSubgraph ? `編集中: ${activeSubgraph}` : 'Macro レベル'}
-              </span>
-            </div>
-            {!activeSubgraph && (
-              <button
-                id="btn-add-macro-block"
-                type="button"
-                className="palette-btn"
-                onClick={handleAddMacroBlock}
-                title="新しいサブグラフ（RepeatBlock）を Macro 経路に直列挿入します"
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Plus size={11} />
-                  新規 Processor ブロック挿入
-                </span>
-                <span className="domain-chip domain-Any">Macro</span>
-              </button>
-            )}
-            {PALETTE_CATEGORIES.map((cat) => {
-              const ops = Object.values(NODE_CATALOG).filter(
-                (m) => m.category === cat && m.allowInSubgraph
-              );
-              if (ops.length === 0) return null;
-              return (
-                <div key={cat} className="palette-group">
-                  <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                    {cat}
-                  </span>
-                  {ops.map((m) => (
-                    <button
-                      key={m.op}
-                      type="button"
-                      className="palette-btn"
-                      disabled={!activeSubgraph}
-                      title={m.description}
-                      onClick={() => handleAddNode(m.op)}
-                    >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <Plus size={11} />
-                        {m.shortLabel}
+          (() => {
+            // Infer the active subgraph's input spatial domain (Grid or Tokens) for gentle palette guidance
+            let activeSubgraphDomain: 'Grid' | 'Tokens' | null = null;
+            if (activeSubgraph) {
+              const sgShapes = validation.subgraph_node_shapes[activeSubgraph] ?? {};
+              const inpNode = ir.subgraphs[activeSubgraph]?.nodes.find((n) => n.op === 'Input');
+              const inpDom = inpNode ? sgShapes[inpNode.id]?.out?.domain : undefined;
+              if (inpDom === 'Grid' || inpDom === 'Tokens') {
+                activeSubgraphDomain = inpDom;
+              } else {
+                const declared = ir.subgraphs[activeSubgraph]?.domain;
+                if (declared === 'Grid' || declared === 'Tokens') activeSubgraphDomain = declared;
+              }
+            }
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0, overflowY: 'auto' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                  <h2 className="section-title">ノードパレット</h2>
+                  {activeSubgraph ? (
+                    activeSubgraphDomain ? (
+                      <span
+                        className={`domain-chip domain-${activeSubgraphDomain}`}
+                        title={`現在開いているサブグラフ '${activeSubgraph}' の入力型`}
+                      >
+                        <span className={`domain-glyph domain-glyph-${activeSubgraphDomain}`} />
+                        {activeSubgraphDomain} 領域
                       </span>
-                      <span className={`domain-chip domain-${m.domain}`}>{m.domain}</span>
-                    </button>
-                  ))}
+                    ) : (
+                      <span style={{ fontSize: 10, color: 'var(--ink-muted)' }}>{activeSubgraph}</span>
+                    )
+                  ) : (
+                    <span style={{ fontSize: 10, color: 'var(--ink-muted)' }}>Macro レベル</span>
+                  )}
                 </div>
-              );
-            })}
-          </div>
+                {!activeSubgraph && (
+                  <button
+                    id="btn-add-macro-block"
+                    type="button"
+                    className="palette-btn"
+                    onClick={handleAddMacroBlock}
+                    title="新しいサブグラフ（RepeatBlock）を Macro 経路に直列挿入します"
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Plus size={11} />
+                      新規 Processor ブロック挿入
+                    </span>
+                    <span className="domain-chip domain-Any">Macro</span>
+                  </button>
+                )}
+                {PALETTE_CATEGORIES.map((cat) => {
+                  const ops = Object.values(NODE_CATALOG).filter(
+                    (m) => m.category === cat && m.allowInSubgraph
+                  );
+                  if (ops.length === 0) return null;
+                  return (
+                    <div key={cat} className="palette-group">
+                      <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
+                        {cat === '空間変換' ? '空間変換（Grid ⇄ Tokens / 解像度）' : cat}
+                      </span>
+                      {ops.map((m) => {
+                        const { inDomain, outDomain } = getOpDomains(m.op);
+                        const isConv = inDomain !== outDomain && inDomain !== 'Any' && outDomain !== 'Any';
+                        const isCrossDomain = Boolean(
+                          activeSubgraphDomain &&
+                            inDomain !== 'Any' &&
+                            inDomain !== activeSubgraphDomain
+                        );
+                        const crossHint = isCrossDomain
+                          ? `\n※ 現在のサブグラフ入力は ${activeSubgraphDomain} です。${
+                              inDomain === 'Tokens'
+                                ? '手前に PatchEmbed または Grid→Tokens'
+                                : '手前に Unpatchify または Tokens→Grid'
+                            } を挟むと接続できます。`
+                          : '';
+                        return (
+                          <button
+                            key={m.op}
+                            type="button"
+                            className={`palette-btn ${isCrossDomain ? 'is-cross-domain' : ''}`}
+                            disabled={!activeSubgraph}
+                            title={`${m.description}${crossHint}`}
+                            onClick={() => handleAddNode(m.op)}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <Plus size={11} />
+                              {m.shortLabel}
+                            </span>
+                            {isConv ? (
+                              <span className="domain-transition">
+                                <span className={`domain-glyph domain-glyph-${inDomain}`} />
+                                <span style={{ color: `var(--dom-${inDomain.toLowerCase()})` }}>
+                                  {inDomain === 'Tokens' ? 'Tok' : inDomain}
+                                </span>
+                                <span style={{ color: 'var(--ink-muted)' }}>→</span>
+                                <span className={`domain-glyph domain-glyph-${outDomain}`} />
+                                <span style={{ color: `var(--dom-${outDomain.toLowerCase()})` }}>
+                                  {outDomain === 'Tokens' ? 'Tok' : outDomain}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className={`domain-chip domain-${inDomain}`}>
+                                <span className={`domain-glyph domain-glyph-${inDomain}`} />
+                                {inDomain === 'Any' ? '共通' : inDomain}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()
         )}
       </aside>
 
@@ -1389,16 +1500,114 @@ function ModelEditorInner({
               position="top-right"
               style={MINIMAP_STYLE}
               maskColor="rgba(238, 242, 246, 0.72)"
-              nodeColor="#1565a8"
+              nodeColor={miniMapNodeColor}
             />
           </ReactFlow>
 
+          {showDomainGuide && (
+            <div className="domain-guide-popover" role="dialog" aria-label="テンソル型のしくみ">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <strong style={{ fontSize: 12 }}>テンソル型のしくみ（2 種類 ＋ Channel-Last 統一）</strong>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ padding: 2 }}
+                  onClick={() => setShowDomainGuide(false)}
+                  aria-label="閉じる"
+                >
+                  <X size={13} />
+                </button>
+              </div>
+              <p style={{ margin: 0, fontSize: 11, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
+                複雑な軸入れ替え (permute) を不要にするため、モデル内のテンソルは{' '}
+                <strong>2D 格子 (Grid)</strong> と <strong>1D トークン列 (Tokens)</strong> の 2 型のみ（末尾は常にチャネル{' '}
+                <code className="mono">D</code>）に統一しています。モデルの入口 (<code>WeatherInput</code>) と出口 (
+                <code>ForecastHead</code>) は常に <strong>Grid</strong> です。
+              </p>
+              <div className="domain-guide-grid">
+                <div className="domain-guide-card is-grid">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, color: 'var(--dom-grid)' }}>
+                    <span className="domain-glyph domain-glyph-Grid" />
+                    <span>Grid（青・実線・四角）</span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--dom-grid)' }}>[B, Lat, Lon, D]</div>
+                  <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.4 }}>
+                    緯度経度の 2D 格子。<code>CircularConv2d</code> / <code>SpectralConv2d</code> /{' '}
+                    <code>GridDownsample</code> / <code>GridUpsample</code> が動作します。
+                  </div>
+                </div>
+                <div className="domain-guide-card is-tokens">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, color: 'var(--dom-tokens)' }}>
+                    <span className="domain-glyph domain-glyph-Tokens" />
+                    <span>Tokens（橙・破線・丸）</span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--dom-tokens)' }}>[B, N, D]</div>
+                  <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.4 }}>
+                    1D のトークン列。<code>MultiHeadSelfAttention</code>（ViT / Transformer 系）が動作します。
+                  </div>
+                </div>
+              </div>
+              <div className="domain-guide-card" style={{ gap: 5 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, fontSize: 11 }}>
+                  <span className="domain-glyph domain-glyph-Any" />
+                  <span>共通 (Any・ひし形) と 4 つの橋渡しノード</span>
+                </div>
+                <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
+                  <div>
+                    ・<strong>共通層 (◆)</strong>: <code>Linear</code> / <code>MLP</code> / <code>LayerNorm</code> /{' '}
+                    <code>RMSNorm</code> / <code>GroupNorm</code> / <code>Activation</code> / <code>Dropout</code> /{' '}
+                    <code>Add</code> / <code>Concat</code> は Grid・Tokens どちらでもそのまま使えます。
+                  </div>
+                  <div style={{ marginTop: 3 }}>
+                    ・<strong>Grid → Tokens (■→●)</strong>: <code>PatchEmbed</code>（パッチ分割あり） /{' '}
+                    <code>Grid→Tokens</code>（純粋 Reshape）
+                  </div>
+                  <div>
+                    ・<strong>Tokens → Grid (●→■)</strong>: <code>Unpatchify</code>（パッチ復元） /{' '}
+                    <code>Tokens→Grid</code>（純粋 Reshape）
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="canvas-hint-strip">
-            {notice
-              ? notice
-              : activeSubgraph
-                ? 'ハンドルをドラッグして配線変更 · エッジクリック＋Delete で切断 · Channel-Last 統一'
-                : 'Encoder / Processor / Decoder をダブルクリックで内部 DAG を自由編集 · 空間型: Grid(青) / Tokens(緑)'}
+            {notice ? (
+              <span style={{ color: 'var(--dom-grid)', fontWeight: 600 }}>{notice}</span>
+            ) : (
+              <>
+                <div className="domain-legend-items">
+                  <span className="domain-legend-item" title="2D 緯度経度格子 [B, Lat, Lon, D]">
+                    <span className="domain-glyph domain-glyph-Grid" />
+                    <span className="domain-legend-line domain-legend-line-Grid" />
+                    <strong style={{ color: 'var(--dom-grid)' }}>Grid</strong>
+                    <span className="mono" style={{ fontSize: 9.5, color: 'var(--ink-muted)' }}>[B,H,W,D]</span>
+                  </span>
+                  <span className="domain-legend-item" title="1D トークン列 [B, N, D]">
+                    <span className="domain-glyph domain-glyph-Tokens" />
+                    <span className="domain-legend-line domain-legend-line-Tokens" />
+                    <strong style={{ color: 'var(--dom-tokens)' }}>Tokens</strong>
+                    <span className="mono" style={{ fontSize: 9.5, color: 'var(--ink-muted)' }}>[B,N,D]</span>
+                  </span>
+                  <span className="domain-legend-item" title="Grid / Tokens どちらでもそのまま動作">
+                    <span className="domain-glyph domain-glyph-Any" />
+                    <span>共通</span>
+                  </span>
+                  <span style={{ color: 'var(--ink-muted)', fontSize: 10.5 }}>
+                    {activeSubgraph ? '· ドラッグ配線 / Delete切断' : '· Wクリックで内部編集'}
+                  </span>
+                </div>
+                <button
+                  id="btn-domain-guide"
+                  type="button"
+                  className={`domain-guide-btn ${showDomainGuide ? 'active' : ''}`}
+                  onClick={() => setShowDomainGuide((v) => !v)}
+                >
+                  <HelpCircle size={12} />
+                  型のしくみ
+                </button>
+              </>
+            )}
           </div>
         </div>
       </main>
@@ -1422,6 +1631,58 @@ function ModelEditorInner({
                   </button>
                 )}
               </div>
+
+              {(() => {
+                const { inDomain, outDomain } = getOpDomains(selectedNode.op);
+                const nodeShapes = activeSubgraph
+                  ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
+                  : validation.macro_node_shapes;
+                const shMap = nodeShapes[selectedNode.id] ?? {};
+                const outSh = shMap.out ?? shMap.x ?? Object.values(shMap)[0];
+                const isConv = inDomain !== outDomain && inDomain !== 'Any' && outDomain !== 'Any';
+                return (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                      padding: '4px 7px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--bg-subtle)',
+                      border: '1px solid var(--border)',
+                      fontSize: 10.5,
+                    }}
+                  >
+                    <span style={{ color: 'var(--ink-muted)' }}>空間型</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      {isConv ? (
+                        <span className="domain-transition">
+                          <span className={`domain-glyph domain-glyph-${inDomain}`} />
+                          <span style={{ color: `var(--dom-${inDomain.toLowerCase()})` }}>{inDomain}</span>
+                          <span style={{ color: 'var(--ink-muted)' }}>→</span>
+                          <span className={`domain-glyph domain-glyph-${outDomain}`} />
+                          <span style={{ color: `var(--dom-${outDomain.toLowerCase()})` }}>{outDomain}</span>
+                        </span>
+                      ) : (
+                        <span className={`domain-chip domain-${outSh?.domain ?? outDomain}`}>
+                          <span className={`domain-glyph domain-glyph-${outSh?.domain ?? outDomain}`} />
+                          {inDomain === 'Any' && outDomain === 'Any'
+                            ? outSh?.domain
+                              ? `共通 (${outSh.domain})`
+                              : '共通 (Any)'
+                            : outDomain}
+                        </span>
+                      )}
+                      {outSh?.label && (
+                        <span className="mono" style={{ fontSize: 10, color: 'var(--ink-secondary)' }}>
+                          {outSh.label}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                );
+              })()}
 
               {(selectedNode.op === 'Subgraph' || selectedNode.op === 'RepeatBlock') &&
                 typeof selectedNode.params.ref === 'string' &&
