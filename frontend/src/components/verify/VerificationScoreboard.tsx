@@ -25,13 +25,16 @@ interface VerificationScoreboardProps {
   spatialLead: number;
   hasCompare: boolean;
   allComparedRuns: ComparedRunEntry[];
+  effectiveDiffTarget: ComparedRunEntry | null;
   effectiveDiffBase: ComparedRunEntry | null;
   activeRegional: ResolvedRegionalReport | null;
   baseRegional: ResolvedRegionalReport | null;
   onChangeTargetVar: (variable: string) => void;
   onChangeActiveRegion: (region: RegionKey) => void;
   onChangeSpatialLead: (lead: number) => void;
+  onChangeDiffTargetId: (runId: string) => void;
   onChangeDiffBaseId: (runId: string) => void;
+  onSwapTargetAndBase: () => void;
 }
 
 export function VerificationScoreboard({
@@ -43,13 +46,16 @@ export function VerificationScoreboard({
   spatialLead,
   hasCompare,
   allComparedRuns,
+  effectiveDiffTarget,
   effectiveDiffBase,
   activeRegional,
   baseRegional,
   onChangeTargetVar,
   onChangeActiveRegion,
   onChangeSpatialLead,
+  onChangeDiffTargetId,
   onChangeDiffBaseId,
+  onSwapTargetAndBase,
 }: VerificationScoreboardProps) {
   const activeRegionMeta = REGION_OPTIONS.find((r) => r.key === activeRegion) ?? REGION_OPTIONS[0];
   const activeVarMeta = getWeatherVarMeta(targetVar);
@@ -68,8 +74,7 @@ export function VerificationScoreboard({
     idx72 >= 0 && activeRegional?.activity_ratio ? activeRegional.activity_ratio[idx72] : null;
   const margin72 = r72 !== null && p72 ? Math.round(((p72 - r72) / p72) * 100) : null;
 
-  // Deltas displayed inside KPI cards compare the active run against effectiveDiffBase
-  // (when the active run IS the baseline, hide card deltas and label as 基準 to avoid ambiguity).
+  // Deltas displayed inside KPI cards compare Target (active run) against Reference (effectiveDiffBase)
   const activeIsBase = Boolean(effectiveDiffBase && activeMeta && effectiveDiffBase.id === activeMeta.run_id);
   const kpiBase = !activeIsBase && baseRegional ? baseRegional : null;
   const baseIdx24 = kpiBase ? kpiBase.leadHours.indexOf(24) : -1;
@@ -95,7 +100,7 @@ export function VerificationScoreboard({
 
   return (
     <>
-      {/* Unified Top Control Strip: Row 1 = Variable Selector, Row 2 = Region, Lead Time, and Diff Baseline */}
+      {/* Unified Top Control Strip: Row 1 = Variable Selector, Row 2 = Region, Lead Time, Row 3 (when comparing) = Target vs Reference */}
       <div className="verify-control-strip" id="verify-control-strip">
         <div className="verify-ctrl-row verify-ctrl-row-primary">
           <div className="verify-ctrl-group" style={{ flex: 1 }}>
@@ -198,45 +203,62 @@ export function VerificationScoreboard({
               ))}
             </div>
           </div>
-
-          {hasCompare && effectiveDiffBase && (
-            <div className="verify-ctrl-group">
-              <span className="verify-ctrl-label">差分基準</span>
-              <select
-                id="verify-diff-base-select"
-                className="select mono"
-                style={{ width: 'auto', maxWidth: 210, fontSize: 12, padding: '4px 8px' }}
-                value={effectiveDiffBase.id}
-                title="差分計算 (対象 − 基準) の基準 Run を選択"
-                onChange={(e) => onChangeDiffBaseId(e.target.value)}
-              >
-                {allComparedRuns.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {runChartLabel(r.meta)}
-                  </option>
-                ))}
-              </select>
-              {allComparedRuns.length === 2 && (
-                <button
-                  id="btn-swap-diff-base"
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ padding: '4px 8px' }}
-                  title="基準 Run と対象 Run を入れ替え"
-                  onClick={() => {
-                    const nextBase =
-                      effectiveDiffBase.id === allComparedRuns[0].id
-                        ? allComparedRuns[1].id
-                        : allComparedRuns[0].id;
-                    onChangeDiffBaseId(nextBase);
-                  }}
-                >
-                  <ArrowLeftRight size={12} />
-                </button>
-              )}
-            </div>
-          )}
         </div>
+
+        {hasCompare && effectiveDiffTarget && effectiveDiffBase && (
+          <div className="verify-ctrl-row verify-ctrl-row-secondary" id="verify-diff-pair-row">
+            <div className="verify-ctrl-group" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="verify-ctrl-label">差分比較 (対象 − 基準)</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span className="run-role-badge target">対象</span>
+                <select
+                  id="verify-diff-target-select"
+                  className="select mono"
+                  style={{ width: 'auto', maxWidth: 210, fontSize: 12, padding: '4px 8px' }}
+                  value={effectiveDiffTarget.id}
+                  title="KPI・詳細・差分の対象実験 (Target) を選択"
+                  onChange={(e) => onChangeDiffTargetId(e.target.value)}
+                >
+                  {allComparedRuns.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {runChartLabel(r.meta)}
+                    </option>
+                  ))}
+                </select>
+              </span>
+              <button
+                id="btn-swap-diff-base"
+                type="button"
+                className="btn btn-sm"
+                style={{ padding: '4px 8px' }}
+                title="対象 (Target) と基準 (Reference) を入れ替え"
+                onClick={onSwapTargetAndBase}
+              >
+                <ArrowLeftRight size={12} />
+              </button>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span className="run-role-badge base">基準</span>
+                <select
+                  id="verify-diff-base-select"
+                  className="select mono"
+                  style={{ width: 'auto', maxWidth: 210, fontSize: 12, padding: '4px 8px' }}
+                  value={effectiveDiffBase.id}
+                  title="差分計算 (対象 − 基準) の基準実験 (Reference) を選択"
+                  onChange={(e) => onChangeDiffBaseId(e.target.value)}
+                >
+                  {allComparedRuns.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {runChartLabel(r.meta)}
+                    </option>
+                  ))}
+                </select>
+              </span>
+              <span className="mono" style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
+                選択中 {allComparedRuns.length} 実験をグラフ比較中
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {activeRegion !== 'global' && activeRegional?.isPartialFallback && (

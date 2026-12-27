@@ -437,6 +437,7 @@ def run_case_rollout(
     variable: str,
     max_lead_hours: int = 120,
     perturbations: list[dict[str, float]] | None = None,
+    init_time: str | None = None,
 ) -> dict[str, Any]:
     """Run real PyTorch autoregressive forecast (and optional butterfly perturbation) for 1 test date."""
     run_dir = work_dir / "runs" / run_id
@@ -462,9 +463,21 @@ def run_case_rollout(
     step_h = pack.step_hours
     n_steps = max(1, max_lead_hours // step_h)
     h_steps = model.history_steps
+    max_valid_idx = len(pack.timestamps) - n_steps - 1
 
-    # Clamp init_idx safely
-    init_idx = max(h_steps - 1, min(len(pack.timestamps) - n_steps - 1, int(init_idx)))
+    if init_time:
+        matched_idx = next(
+            (i for i, ts in enumerate(pack.timestamps) if hours_to_iso(int(ts)) == init_time),
+            None,
+        )
+        if matched_idx is None or matched_idx < h_steps - 1 or matched_idx > max_valid_idx:
+            raise ValueError(
+                f"初期時刻 {init_time} はこの実験のデータパック（{meta['pack_id']}）に含まれないかロールアウト範囲外です。"
+            )
+        init_idx = matched_idx
+    else:
+        # Clamp init_idx safely
+        init_idx = max(h_steps - 1, min(max_valid_idx, int(init_idx)))
     if variable not in pack.variables:
         variable = pack.variables[0]
     vi = pack.variables.index(variable)

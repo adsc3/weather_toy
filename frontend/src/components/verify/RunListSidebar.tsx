@@ -25,15 +25,17 @@ import { runDisplayName } from './verifyUtils';
 
 interface RunListSidebarProps {
   runs: SavedRunMeta[];
-  selectedRunId: string | null;
-  compareIds: string[];
+  selectedRunIds: string[];
+  targetRunId: string | null;
+  baseRunId: string | null;
+  runColorMap: Record<string, string>;
   activeMeta?: SavedRunMeta;
   activeVer?: VerificationReport;
   targetVar: string;
   spatialLead: number;
   rerunning: boolean;
-  onSelectRun: (runId: string) => void;
-  onToggleCompare: (runId: string) => void;
+  onToggleRun: (runId: string) => void;
+  onKeepOnlyTarget: () => void;
   onRefreshRuns: () => void;
   onDeleteRun: (runId: string) => Promise<boolean>;
   onMoveRunFolder: (runId: string, nextFolder: string) => Promise<boolean>;
@@ -48,15 +50,17 @@ interface RunListSidebarProps {
 
 export function RunListSidebar({
   runs,
-  selectedRunId,
-  compareIds,
+  selectedRunIds,
+  targetRunId,
+  baseRunId,
+  runColorMap,
   activeMeta,
   activeVer,
   targetVar,
   spatialLead,
   rerunning,
-  onSelectRun,
-  onToggleCompare,
+  onToggleRun,
+  onKeepOnlyTarget,
   onRefreshRuns,
   onDeleteRun,
   onMoveRunFolder,
@@ -140,6 +144,8 @@ export function RunListSidebar({
     if (ok) setConfirmDeleteRunId(null);
   };
 
+  const isMultiCompare = selectedRunIds.length >= 2;
+
   return (
     <aside className="verify-rail">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
@@ -191,6 +197,25 @@ export function RunListSidebar({
         )}
       </div>
 
+      <div className="run-selection-bar">
+        <span>
+          選択中: <strong className="mono">{selectedRunIds.length}</strong> 件
+          <span style={{ color: 'var(--ink-muted)', marginLeft: 4 }}>· クリックで複数選択</span>
+        </span>
+        {isMultiCompare && (
+          <button
+            id="btn-verify-solo-target"
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ padding: '1px 6px', fontSize: 10 }}
+            title="対象 (Target) の1件のみに戻す"
+            onClick={onKeepOnlyTarget}
+          >
+            1件に戻す
+          </button>
+        )}
+      </div>
+
       <div className="run-list">
         {groupedRuns.totalFiltered === 0 ? (
           <div style={{ fontSize: 11, color: 'var(--ink-muted)', padding: '8px 6px' }}>
@@ -222,8 +247,10 @@ export function RunListSidebar({
                 {!isCollapsed && (
                   <div className="folder-items">
                     {items.map((r) => {
-                      const isPrimary = r.run_id === selectedRunId;
-                      const isCmp = compareIds.includes(r.run_id);
+                      const isSelected = selectedRunIds.includes(r.run_id);
+                      const isTarget = r.run_id === targetRunId;
+                      const isBase = isMultiCompare && r.run_id === baseRunId;
+                      const runColor = runColorMap[r.run_id];
                       const isEditingF = editingFolderRunId === r.run_id;
                       const isEditingN = editingNameRunId === r.run_id;
                       const isConfirmDel = confirmDeleteRunId === r.run_id;
@@ -234,30 +261,48 @@ export function RunListSidebar({
                       return (
                         <div
                           key={r.run_id}
-                          className={`run-item ${isPrimary ? 'active' : ''}`}
-                          onClick={() => onSelectRun(r.run_id)}
+                          className={`run-item ${isSelected ? 'active' : ''}`}
+                          style={
+                            isSelected && runColor
+                              ? { borderLeftColor: runColor }
+                              : undefined
+                          }
+                          role="checkbox"
+                          aria-checked={isSelected}
+                          onClick={() => onToggleRun(r.run_id)}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                            <strong
-                              className="mono"
-                              style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                              title={`${dispName} (${r.run_id})`}
-                            >
-                              {dispName}
-                            </strong>
-                            <div className="run-item-actions" onClick={(e) => e.stopPropagation()}>
-                              <label
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10, color: 'var(--ink-muted)', cursor: 'pointer' }}
-                                title="グラフ上に比較オーバーレイ"
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5 }}>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                              <span
+                                className="run-item-check"
+                                style={
+                                  isSelected && runColor
+                                    ? { background: runColor, borderColor: runColor }
+                                    : undefined
+                                }
+                                aria-hidden="true"
                               >
-                                <input
-                                  type="checkbox"
-                                  checked={isCmp}
-                                  disabled={isPrimary}
-                                  onChange={() => onToggleCompare(r.run_id)}
-                                />
-                                比較
-                              </label>
+                                {isSelected && <Check size={11} strokeWidth={3} />}
+                              </span>
+                              <strong
+                                className="mono"
+                                style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                                title={`${dispName} (${r.run_id})`}
+                              >
+                                {dispName}
+                              </strong>
+                              {isMultiCompare && isTarget && (
+                                <span className="run-role-badge target" title="差分・詳細の対象実験 (Target)">
+                                  対象
+                                </span>
+                              )}
+                              {isBase && (
+                                <span className="run-role-badge base" title="差分の基準実験 (Reference)">
+                                  基準
+                                </span>
+                              )}
+                            </div>
+                            <div className="run-item-actions" onClick={(e) => e.stopPropagation()}>
                               <button
                                 type="button"
                                 className="btn-icon-subtle"
@@ -464,7 +509,7 @@ export function RunListSidebar({
                 type="button"
                 className="btn btn-sm btn-primary"
                 style={{ flex: 1 }}
-                disabled={rerunning || !selectedRunId}
+                disabled={rerunning || !targetRunId}
                 onClick={() => onRerunVerification(rerunInits)}
               >
                 <RefreshCw size={11} />

@@ -28,7 +28,7 @@ export function RunComparisonDiffTable({ comparedMetas }: RunComparisonDiffTable
     { label: 'メモ', values: comparedMetas.map((m) => m.run_note || '—') },
     { label: '入力ステップ数', values: comparedMetas.map((m) => formatHistorySteps(m)) },
     { label: 'パラメータ数', values: comparedMetas.map((m) => `${(m.total_params / 1e3).toFixed(1)}K`) },
-    { label: 'LN / Head / Pad', values: comparedMetas.map((m) => `${m.ln_style.toUpperCase()} / ${m.head_mode} / ${m.pad_modes.join(',') || 'N/A'}`) },
+    { label: 'LN / Head / Pad', values: comparedMetas.map((m) => `${(m.ln_style ?? 'pre').toUpperCase()} / ${m.head_mode ?? 'delta'} / ${(m.pad_modes ?? []).join(',') || 'N/A'}`) },
     { label: 'Static 特徴量', values: comparedMetas.map((m) => formatFeaturesList(m).staticStr) },
     { label: 'Forcing 特徴量', values: comparedMetas.map((m) => formatFeaturesList(m).forcingStr) },
     { label: 'Loss 配合', values: comparedMetas.map((m) => m.loss_summary || summarizeLossConfig(m.train_config?.loss_config, m.train_config?.loss_type)) },
@@ -54,7 +54,7 @@ export function RunComparisonDiffTable({ comparedMetas }: RunComparisonDiffTable
               <th>項目</th>
               {comparedMetas.map((m, i) => (
                 <th key={m.run_id} className="mono" style={{ textAlign: 'left' }} title={m.run_id}>
-                  <span style={{ color: i === 0 ? '#1565a8' : COMPARE_COLORS[(i - 1) % COMPARE_COLORS.length] }}>●</span>{' '}
+                  <span style={{ color: COMPARE_COLORS[i % COMPARE_COLORS.length] }}>●</span>{' '}
                   {runChartLabel(m)}
                 </th>
               ))}

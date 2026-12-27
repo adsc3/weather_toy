@@ -8,7 +8,18 @@ import {
   type VerificationVarReport,
 } from '../../types/modelIr';
 
-export const COMPARE_COLORS = ['#0e7c7b', '#7c3aed', '#c2410c'];
+export const COMPARE_COLORS = [
+  '#0b66a3', // Cobalt Blue
+  '#c85a00', // Warm Orange
+  '#0e7c7b', // Deep Teal
+  '#7c3aed', // Violet
+  '#b91c1c', // Crimson
+  '#a16207', // Ochre
+  '#be185d', // Magenta
+  '#047857', // Emerald
+  '#334155', // Slate
+  '#2563eb', // Royal Blue
+];
 
 export interface ComparedRunEntry {
   id: string;

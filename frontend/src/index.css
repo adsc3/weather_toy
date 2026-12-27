@@ -113,8 +113,8 @@ pre,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 0 16px;
+  gap: 10px;
+  padding: 0 12px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   box-shadow: var(--shadow-xs);
@@ -1659,16 +1659,28 @@ pre,
   padding-right: 2px;
 }
 
+.run-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 2px;
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
 .run-item {
   padding: 8px 9px;
   border: 1px solid var(--border);
+  border-left: 3px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 3px;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  user-select: none;
+  transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
 }
 
 .run-item:hover {
@@ -1679,6 +1691,43 @@ pre,
 .run-item.active {
   border-color: var(--cobalt);
   background: var(--cobalt-soft);
+}
+
+.run-item-check {
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  background: #ffffff;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.run-role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.run-role-badge.target {
+  background: var(--dom-grid);
+  color: #ffffff;
+}
+
+.run-role-badge.base {
+  background: var(--dom-tokens-bg);
+  color: var(--dom-tokens);
+  border: 1px solid var(--dom-tokens-border);
 }
 
 .maps-grid-2 {

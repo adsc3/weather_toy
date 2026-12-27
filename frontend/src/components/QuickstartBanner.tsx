@@ -112,12 +112,13 @@ export function QuickstartBanner({
         <button
           id="btn-qs-dismiss"
           type="button"
-          className="btn btn-sm btn-ghost"
-          style={{ padding: '2px 5px' }}
-          title="はじめてガイドを閉じる"
+          className="btn btn-sm"
+          style={{ padding: '3px 9px', gap: 4 }}
+          title="はじめてガイドを閉じる（右上「?」からいつでも再表示できます）"
           aria-label="はじめてガイドを閉じる"
           onClick={onDismiss}
         >
+          <span>閉じる</span>
           <X size={13} />
         </button>
       </div>

@@ -27,8 +27,8 @@ interface VerificationChartsPanelProps {
   activeRegion: RegionKey;
   spatialLead: number;
   hasCompare: boolean;
-  compareEntries: ComparedRunEntry[];
   allComparedRuns: ComparedRunEntry[];
+  effectiveDiffTarget: ComparedRunEntry | null;
   effectiveDiffBase: ComparedRunEntry | null;
   activeRegional: ResolvedRegionalReport;
   baseRegional: ResolvedRegionalReport | null;
@@ -43,8 +43,8 @@ export function VerificationChartsPanel({
   activeRegion,
   spatialLead,
   hasCompare,
-  compareEntries,
   allComparedRuns,
+  effectiveDiffTarget,
   effectiveDiffBase,
   activeRegional,
   baseRegional,
@@ -53,6 +53,19 @@ export function VerificationChartsPanel({
   const [curveMode, setCurveMode] = useState<'abs' | 'diff' | 'rel'>('abs');
 
   const activeRegionMeta = REGION_OPTIONS.find((r) => r.key === activeRegion) ?? REGION_OPTIONS[0];
+  const targetId = effectiveDiffTarget?.id ?? activeMeta?.run_id ?? null;
+  const baseId = effectiveDiffBase?.id ?? null;
+
+  const formatSeriesName = (run: ComparedRunEntry, prefix = '', suffix = ''): string => {
+    const base = runChartLabel(run.meta);
+    const tag =
+      hasCompare && run.id === targetId
+        ? ' [対象]'
+        : hasCompare && run.id === baseId
+          ? ' [基準]'
+          : '';
+    return `${prefix}${base}${tag}${suffix}`;
+  };
 
   const effCurveMode: 'abs' | 'diff' | 'rel' = !hasCompare
     ? 'abs'
@@ -82,16 +95,16 @@ export function VerificationChartsPanel({
       if (aligned.leads.length === 0) continue;
       if (xOut.length === 0 || aligned.leads.length < xOut.length) xOut = aligned.leads;
       sOut.push({
-        name: `${runChartLabel(run.meta)} − ${baseLabel}`,
+        name: `${runChartLabel(run.meta)}${run.id === targetId ? ' [対象]' : ''} − ${baseLabel}`,
         color: run.color,
         values: computeScoreDiff(aligned.a, aligned.b, relativePct),
-        width: run.id === activeMeta?.run_id ? 2.5 : 2,
+        width: run.id === targetId ? 2.6 : 1.9,
       });
     }
     return { xValues: xOut, series: sOut };
   };
 
-  const compareRegionalPairs = compareEntries.map((c) => ({
+  const allRegionalRuns = allComparedRuns.map((c) => ({
     ...c,
     rep: resolveRegionalReport(c.ver, c.vr, activeRegion),
   }));
@@ -123,9 +136,9 @@ export function VerificationChartsPanel({
           >
             {chartTab === 'rmse' && '気候値と持続予報の2本のベースラインと比較。差分モードでは負 (0 未満) が基準 Run より改善を示します。'}
             {chartTab === 'acc' && 'WeatherBench 2 標準の緯度重み付きアノマリー相関係数（気候値を使用）。差分モードでは正 (0 超) が基準 Run より改善を示します。'}
-            {chartTab === 'bias' && '予測値 − 真値 の面積重み付き平均（系統的な過大+/過小-バイアス）。差分モードは Target − Base のバイアス差を示します。'}
+            {chartTab === 'bias' && '予測値 − 真値 の面積重み付き平均（系統的な過大+/過小-バイアス）。差分モードは 対象 − 基準 のバイアス差を示します。'}
             {chartTab === 'activity' && 'Activity Ratio = 予測偏差の空間標準偏差 ÷ 真値偏差の空間標準偏差。1.0 が理想で、0.7 を切ると平均化によるぼやけが強い状態です。'}
-            {chartTab === 'spec' && '中高緯度帯 (28–62°) の東西フーリエパワースペクトル。差分 (dB) モードでは 10·log10(Target/基準) と ERA5 真値/基準 の差を比較でき、真値曲線に近いほど再現度が高いことを示します。'}
+            {chartTab === 'spec' && '中高緯度帯 (28–62°) の東西フーリエパワースペクトル。差分 (dB) モードでは 10·log10(対象/基準) と ERA5 真値/基準 の差を比較でき、真値曲線に近いほど再現度が高いことを示します。'}
           </HelpTip>
         </div>
 
@@ -212,14 +225,13 @@ export function VerificationChartsPanel({
           <LineChart
             xValues={activeRegional.leadHours}
             series={[
-              { name: runChartLabel(activeMeta), color: '#1565a8', values: activeRegional.model_rmse, width: 2.5 },
-              ...compareRegionalPairs.map((c) => {
+              ...allRegionalRuns.map((c) => {
                 const aligned = alignLeadSeries(activeRegional.leadHours, activeRegional.model_rmse, c.rep.leadHours, c.rep.model_rmse);
                 return {
-                  name: runChartLabel(c.meta),
+                  name: formatSeriesName(c),
                   color: c.color,
                   values: aligned.leads.length === activeRegional.leadHours.length ? aligned.b : c.rep.model_rmse,
-                  width: 2,
+                  width: c.id === targetId ? 2.6 : c.id === baseId ? 2.2 : 1.8,
                 };
               }),
               { name: '持続予報 (Persistence)', color: '#b4690e', values: activeRegional.persistence_rmse, dashed: true },
@@ -254,13 +266,15 @@ export function VerificationChartsPanel({
           <LineChart
             xValues={activeRegional.leadHours}
             series={[
-              { name: runChartLabel(activeMeta), color: '#1565a8', values: activeRegional.model_acc, width: 2.5 },
-              ...compareRegionalPairs.map((c) => ({
-                name: runChartLabel(c.meta),
-                color: c.color,
-                values: c.rep.model_acc,
-                width: 2,
-              })),
+              ...allRegionalRuns.map((c) => {
+                const aligned = alignLeadSeries(activeRegional.leadHours, activeRegional.model_acc, c.rep.leadHours, c.rep.model_acc);
+                return {
+                  name: formatSeriesName(c),
+                  color: c.color,
+                  values: aligned.leads.length === activeRegional.leadHours.length ? aligned.b : c.rep.model_acc,
+                  width: c.id === targetId ? 2.6 : c.id === baseId ? 2.2 : 1.8,
+                };
+              }),
               ...(activeRegional.persistence_acc.length > 0
                 ? [{ name: '持続予報 (Persistence)', color: '#b4690e', values: activeRegional.persistence_acc, dashed: true }]
                 : []),
@@ -294,16 +308,16 @@ export function VerificationChartsPanel({
         {chartTab === 'bias' && !isDiffCurve && (
           <LineChart
             xValues={activeRegional.leadHours}
-            series={[
-              { name: `Bias: ${runChartLabel(activeMeta)}`, color: '#1565a8', values: activeRegional.model_bias, width: 2.4 },
-              ...compareRegionalPairs.map((c) => ({
-                name: `Bias: ${runChartLabel(c.meta)}`,
+            series={allRegionalRuns.map((c) => {
+              const aligned = alignLeadSeries(activeRegional.leadHours, activeRegional.model_bias, c.rep.leadHours, c.rep.model_bias);
+              return {
+                name: formatSeriesName(c, 'Bias: '),
                 color: c.color,
-                values: c.rep.model_bias,
-                dashed: true,
-                width: 2,
-              })),
-            ]}
+                values: aligned.leads.length === activeRegional.leadHours.length ? aligned.b : c.rep.model_bias,
+                dashed: hasCompare && c.id === baseId,
+                width: c.id === targetId ? 2.5 : c.id === baseId ? 2.1 : 1.8,
+              };
+            })}
             xLabel="予報リードタイム (hours)"
             yLabel={`Bias (${varReport.unit})`}
             thresholdY={{ value: 0, label: '0 (無バイアス)', color: '#0f2233' }}
@@ -332,18 +346,15 @@ export function VerificationChartsPanel({
           activeRegional.activity_ratio ? (
             <LineChart
               xValues={activeRegional.leadHours}
-              series={[
-                { name: `Activity: ${runChartLabel(activeMeta)}`, color: '#0e7c7b', values: activeRegional.activity_ratio, width: 2.4 },
-                ...compareRegionalPairs
-                  .filter((c) => c.rep.activity_ratio && c.rep.activity_ratio.length > 0)
-                  .map((c) => ({
-                    name: `Activity: ${runChartLabel(c.meta)}`,
-                    color: c.color,
-                    values: c.rep.activity_ratio!,
-                    dashed: true,
-                    width: 2,
-                  })),
-              ]}
+              series={allRegionalRuns
+                .filter((c) => c.rep.activity_ratio && c.rep.activity_ratio.length > 0)
+                .map((c) => ({
+                  name: formatSeriesName(c, 'Activity: '),
+                  color: c.color,
+                  values: c.rep.activity_ratio!,
+                  dashed: hasCompare && c.id === baseId,
+                  width: c.id === targetId ? 2.5 : c.id === baseId ? 2.1 : 1.8,
+                }))}
               xLabel="予報リードタイム (hours)"
               yLabel="Activity Ratio"
               yMin={0}
@@ -380,14 +391,14 @@ export function VerificationChartsPanel({
             xValues={activeVer.wavenumbers}
             series={[
               { name: 'ERA5 真値', color: '#0f2233', values: leadBlock.truth_spectrum, width: 2.2 },
-              { name: `${runChartLabel(activeMeta)} (+${spatialLead}h)`, color: '#1565a8', values: leadBlock.pred_spectrum, width: 2.2 },
-              ...compareEntries
+              ...allComparedRuns
                 .filter((c) => c.vr.by_lead[String(spatialLead)])
                 .map((c) => ({
-                  name: `${runChartLabel(c.meta)} (+${spatialLead}h)`,
+                  name: formatSeriesName(c, '', ` (+${spatialLead}h)`),
                   color: c.color,
                   values: c.vr.by_lead[String(spatialLead)].pred_spectrum,
-                  dashed: true,
+                  dashed: hasCompare && c.id === baseId,
+                  width: c.id === targetId ? 2.4 : 1.9,
                 })),
             ]}
             xLabel="東西波数 k (中高緯度 28–62° 平均)"

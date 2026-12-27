@@ -118,7 +118,7 @@ function computeMaxRolloutSteps(trainCfg: TrainConfig): number {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<StudioTab>('editor');
+  const [activeTab, setActiveTab] = useState<StudioTab>('data');
   const [presets, setPresets] = useState<ModelIR[]>(BUILTIN_PRESETS);
   const [savedModels, setSavedModels] = useState<SavedModelRecord[]>(() => loadLocalModelsFallback());
   const [lossPresets, setLossPresets] = useState<LossPresetItem[]>([]);
@@ -135,6 +135,7 @@ export function App() {
   const [health, setHealth] = useState<HealthInfo>({ online: false });
   const [initialLoaded, setInitialLoaded] = useState<boolean>(false);
   const [quickstartDismissed, setQuickstartDismissed] = useState<boolean>(() => loadQuickstartDismissed());
+  const [quickstartManualOpen, setQuickstartManualOpen] = useState<boolean | null>(null);
   const [remoteValidation, setRemoteValidation] = useState<ValidationResult | null>(null);
   const [dataEstimate, setDataEstimate] = useState<DataEstimate | null>(null);
   const [cacheInventory, setCacheInventory] = useState<CacheInventory | null>(null);
@@ -464,6 +465,7 @@ export function App() {
 
   const handleDismissQuickstart = useCallback(() => {
     setQuickstartDismissed(true);
+    setQuickstartManualOpen(false);
     try {
       window.localStorage.setItem(QUICKSTART_DISMISSED_KEY, '1');
     } catch {
@@ -664,7 +666,16 @@ export function App() {
 
   const fetchBadge = fetchJob.status === 'fetching' ? `取得中 ${fetchJob.pct}%` : null;
   const hasRealDataPack = localPacks.some((p) => p.has_arrays);
-  const showQuickstart = initialLoaded && !quickstartDismissed && savedRuns.length === 0;
+  const autoQuickstart = initialLoaded && !quickstartDismissed && savedRuns.length === 0;
+  const showQuickstart = quickstartManualOpen !== null ? quickstartManualOpen : autoQuickstart;
+
+  const handleToggleQuickstart = () => {
+    if (showQuickstart) {
+      handleDismissQuickstart();
+    } else {
+      setQuickstartManualOpen(true);
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -679,6 +690,8 @@ export function App() {
         savedRunsCount={savedRuns.length}
         fetchBadge={fetchBadge}
         trainBadge={trainBadge}
+        quickstartOpen={showQuickstart}
+        onToggleQuickstart={handleToggleQuickstart}
       />
 
       {showQuickstart && (

@@ -357,6 +357,7 @@ class VerifyRerunRequest(BaseModel):
 
 class VerifyCaseRequest(BaseModel):
     init_idx: int = Field(ge=0)
+    init_time: str | None = None
     variable: str = "Z500"
     max_lead_hours: int = Field(default=120, ge=6, le=720)
     perturbations: list[dict[str, float]] = Field(default_factory=list)
@@ -1338,9 +1339,12 @@ def create_app() -> FastAPI:
                 variable=req.variable,
                 max_lead_hours=req.max_lead_hours,
                 perturbations=req.perturbations or None,
+                init_time=req.init_time,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     # Serve static built frontend if present
     dist_dir = Path(os.environ.get("WEATHER_TOY_STATIC_DIR", str(DEFAULT_FRONTEND_DIST))).resolve()

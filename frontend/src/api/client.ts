@@ -534,7 +534,8 @@ export async function runVerifyCaseRemote(
   initIdx: number,
   variable: string,
   maxLeadHours = 120,
-  perturbations: Array<{ latDeg: number; lonDeg: number; ampMeters: number }> = []
+  perturbations: Array<{ latDeg: number; lonDeg: number; ampMeters: number }> = [],
+  initTime?: string
 ): Promise<CaseRolloutResult | null> {
   try {
     const res = await fetch(`/api/verify/runs/${encodeURIComponent(runId)}/case`, {
@@ -542,6 +543,7 @@ export async function runVerifyCaseRemote(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         init_idx: initIdx,
+        init_time: initTime ?? null,
         variable,
         max_lead_hours: maxLeadHours,
         perturbations,

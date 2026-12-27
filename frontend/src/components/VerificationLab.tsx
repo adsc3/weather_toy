@@ -41,21 +41,51 @@ export function VerificationLab({
   onRestoreExperimentToTrain,
   onSaveRunModelAsPreset,
 }: VerificationLabProps) {
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(
-    initialRunId ?? runs[0]?.run_id ?? null
+  const initialFirst = initialRunId ?? runs[0]?.run_id ?? null;
+  const [selectedRunIds, setSelectedRunIds] = useState<string[]>(
+    initialFirst ? [initialFirst] : []
   );
+  const [diffTargetId, setDiffTargetId] = useState<string | null>(initialFirst);
+  const [diffBaseId, setDiffBaseId] = useState<string | null>(null);
   const [prevInitialRunId, setPrevInitialRunId] = useState<string | null | undefined>(initialRunId);
   if (initialRunId !== prevInitialRunId) {
     setPrevInitialRunId(initialRunId);
-    if (initialRunId) setSelectedRunId(initialRunId);
+    if (initialRunId) {
+      setSelectedRunIds((prev) =>
+        prev.includes(initialRunId) ? prev : [initialRunId, ...prev]
+      );
+      setDiffTargetId(initialRunId);
+    }
   }
 
-  const effectiveSelectedRunId =
-    selectedRunId && runs.some((r) => r.run_id === selectedRunId)
-      ? selectedRunId
-      : runs[0]?.run_id ?? null;
+  const effectiveSelectedIds = useMemo(() => {
+    const valid = selectedRunIds.filter((id) => runs.some((r) => r.run_id === id));
+    if (valid.length > 0) return valid;
+    return runs[0] ? [runs[0].run_id] : [];
+  }, [selectedRunIds, runs]);
 
-  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const effectiveTargetId =
+    diffTargetId && effectiveSelectedIds.includes(diffTargetId)
+      ? diffTargetId
+      : effectiveSelectedIds[0] ?? null;
+
+  const effectiveBaseId =
+    effectiveSelectedIds.length >= 2
+      ? diffBaseId &&
+        effectiveSelectedIds.includes(diffBaseId) &&
+        diffBaseId !== effectiveTargetId
+        ? diffBaseId
+        : effectiveSelectedIds.find((id) => id !== effectiveTargetId) ?? null
+      : null;
+
+  const runColorMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    effectiveSelectedIds.forEach((id, idx) => {
+      map[id] = COMPARE_COLORS[idx % COMPARE_COLORS.length];
+    });
+    return map;
+  }, [effectiveSelectedIds]);
+
   const [reports, setReports] = useState<
     Record<string, { meta: SavedRunMeta; verification: VerificationReport }>
   >({});
@@ -66,7 +96,6 @@ export function VerificationLab({
   const [targetVar, setTargetVar] = useState<string>('Z500');
   const [activeRegion, setActiveRegion] = useState<RegionKey>('global');
   const [spatialLead, setSpatialLead] = useState<number>(72);
-  const [diffBaseId, setDiffBaseId] = useState<string | null>(null);
   const [rerunning, setRerunning] = useState(false);
   const [inspectorExpanded, setInspectorExpanded] = useState(false);
 
@@ -76,13 +105,12 @@ export function VerificationLab({
   };
 
   const pendingRunIds = useMemo(() => {
-    const needed = [effectiveSelectedRunId, ...compareIds].filter((x): x is string => Boolean(x));
-    return needed.filter((id) => !reports[id] && !failedRunIds[id]);
-  }, [effectiveSelectedRunId, compareIds, reports, failedRunIds]);
+    return effectiveSelectedIds.filter((id) => !reports[id] && !failedRunIds[id]);
+  }, [effectiveSelectedIds, reports, failedRunIds]);
 
   const loadingRun = pendingRunIds.length > 0;
 
-  // Load selected & comparison runs
+  // Load all selected runs
   useEffect(() => {
     if (pendingRunIds.length === 0) return;
 
@@ -115,7 +143,7 @@ export function VerificationLab({
     };
   }, [pendingRunIds]);
 
-  const activeEntry = effectiveSelectedRunId ? reports[effectiveSelectedRunId] : undefined;
+  const activeEntry = effectiveTargetId ? reports[effectiveTargetId] : undefined;
   const activeVer = activeEntry?.verification;
   const activeMeta = activeEntry?.meta;
 
@@ -135,10 +163,49 @@ export function VerificationLab({
     onRefreshRuns();
   };
 
+  const handleToggleRun = (runId: string) => {
+    setSelectedRunIds((prev) => {
+      const current = prev.filter((id) => runs.some((r) => r.run_id === id));
+      const baseList = current.length > 0 ? current : effectiveSelectedIds;
+      if (baseList.includes(runId)) {
+        if (baseList.length <= 1) return baseList;
+        return baseList.filter((id) => id !== runId);
+      }
+      return [...baseList, runId];
+    });
+  };
+
+  const handleKeepOnlyTarget = () => {
+    if (!effectiveTargetId) return;
+    setSelectedRunIds([effectiveTargetId]);
+    setDiffTargetId(effectiveTargetId);
+    setDiffBaseId(null);
+  };
+
+  const handleChangeDiffTargetId = (nextId: string) => {
+    if (nextId === effectiveBaseId && effectiveTargetId) {
+      setDiffBaseId(effectiveTargetId);
+    }
+    setDiffTargetId(nextId);
+  };
+
+  const handleChangeDiffBaseId = (nextId: string) => {
+    if (nextId === effectiveTargetId && effectiveBaseId) {
+      setDiffTargetId(effectiveBaseId);
+    }
+    setDiffBaseId(nextId);
+  };
+
+  const handleSwapTargetAndBase = () => {
+    if (!effectiveTargetId || !effectiveBaseId) return;
+    setDiffTargetId(effectiveBaseId);
+    setDiffBaseId(effectiveTargetId);
+  };
+
   const handleDeleteRunById = async (runId: string): Promise<boolean> => {
     const ok = await deleteVerifyRunRemote(runId);
     if (ok) {
-      setCompareIds((prev) => prev.filter((x) => x !== runId));
+      setSelectedRunIds((prev) => prev.filter((x) => x !== runId));
       setReports((prev) => {
         const copy = { ...prev };
         delete copy[runId];
@@ -150,7 +217,8 @@ export function VerificationLab({
         delete copy[runId];
         return copy;
       });
-      if (effectiveSelectedRunId === runId) setSelectedRunId(null);
+      if (diffTargetId === runId) setDiffTargetId(null);
+      if (diffBaseId === runId) setDiffBaseId(null);
       showToast(`Run '${runId}' を削除しました`);
       onRefreshRuns();
     }
@@ -207,13 +275,13 @@ export function VerificationLab({
   };
 
   const handleRerunVerification = async (nInits: number) => {
-    if (!effectiveSelectedRunId) return;
+    if (!effectiveTargetId) return;
     setRerunning(true);
-    const res = await rerunVerifyRemote(effectiveSelectedRunId, nInits, 120);
+    const res = await rerunVerifyRemote(effectiveTargetId, nInits, 120);
     if (res && activeMeta) {
       setReports((prev) => ({
         ...prev,
-        [effectiveSelectedRunId]: { meta: activeMeta, verification: res.verification },
+        [effectiveTargetId]: { meta: activeMeta, verification: res.verification },
       }));
       onRefreshRuns();
     }
@@ -223,13 +291,6 @@ export function VerificationLab({
   const handleSaveModelPreset = async (ir: ModelIR) => {
     const ok = await onSaveRunModelAsPreset(ir);
     showToast(ok ? `マイモデル '${ir.name}' に保存しました` : '保存に失敗しました');
-  };
-
-  const toggleCompare = (id: string) => {
-    if (id === effectiveSelectedRunId) return;
-    setCompareIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev.slice(-2), id]
-    );
   };
 
   if (runs.length === 0) {
@@ -264,40 +325,25 @@ export function VerificationLab({
   const varReport = activeVer?.per_variable[effectiveTargetVar];
   const leadBlock = varReport?.by_lead[String(effectiveSpatialLead)];
 
-  const compareEntries: ComparedRunEntry[] = compareIds
-    .filter((id) => id !== effectiveSelectedRunId && reports[id]?.verification?.per_variable[effectiveTargetVar])
-    .map((id, idx) => ({
+  const allComparedRuns: ComparedRunEntry[] = effectiveSelectedIds
+    .filter((id) => Boolean(reports[id]?.verification?.per_variable[effectiveTargetVar]))
+    .map((id) => ({
       id,
       meta: reports[id].meta,
       ver: reports[id].verification,
       vr: reports[id].verification.per_variable[effectiveTargetVar],
-      color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
+      color: runColorMap[id] ?? COMPARE_COLORS[0],
     }));
 
-  const allComparedRuns: ComparedRunEntry[] =
-    activeMeta && activeVer && varReport
-      ? [
-          {
-            id: activeMeta.run_id,
-            meta: activeMeta,
-            ver: activeVer,
-            vr: varReport,
-            color: '#1565a8',
-          },
-          ...compareEntries,
-        ]
-      : [];
-
-  const hasCompare = compareEntries.length > 0 && allComparedRuns.length >= 2;
-  const effectiveDiffBase = hasCompare
-    ? allComparedRuns.find((r) => r.id === diffBaseId) ?? compareEntries[0]
-    : null;
   const effectiveDiffTarget =
-    hasCompare && effectiveDiffBase
-      ? effectiveDiffBase.id === activeMeta?.run_id
-        ? compareEntries[0]
-        : allComparedRuns[0]
+    allComparedRuns.find((r) => r.id === effectiveTargetId) ?? allComparedRuns[0] ?? null;
+  const effectiveDiffBase =
+    allComparedRuns.length >= 2 && effectiveDiffTarget
+      ? allComparedRuns.find((r) => r.id === effectiveBaseId && r.id !== effectiveDiffTarget.id) ??
+        allComparedRuns.find((r) => r.id !== effectiveDiffTarget.id) ??
+        null
       : null;
+  const hasCompare = Boolean(effectiveDiffTarget && effectiveDiffBase && allComparedRuns.length >= 2);
 
   const activeRegional =
     activeVer && varReport
@@ -307,29 +353,25 @@ export function VerificationLab({
     ? resolveRegionalReport(effectiveDiffBase.ver, effectiveDiffBase.vr, activeRegion)
     : null;
 
-  const comparedMetas: SavedRunMeta[] = activeMeta
-    ? [
-        activeMeta,
-        ...compareIds
-          .filter((id) => id !== activeMeta.run_id)
-          .map((id) => reports[id]?.meta ?? runs.find((r) => r.run_id === id))
-          .filter((x): x is SavedRunMeta => Boolean(x)),
-      ]
-    : [];
+  const comparedMetas: SavedRunMeta[] = effectiveSelectedIds
+    .map((id) => reports[id]?.meta ?? runs.find((r) => r.run_id === id))
+    .filter((x): x is SavedRunMeta => Boolean(x));
 
   return (
     <div className="verify-layout">
       <RunListSidebar
         runs={runs}
-        selectedRunId={effectiveSelectedRunId}
-        compareIds={compareIds}
+        selectedRunIds={effectiveSelectedIds}
+        targetRunId={effectiveTargetId}
+        baseRunId={effectiveBaseId}
+        runColorMap={runColorMap}
         activeMeta={activeMeta}
         activeVer={activeVer}
         targetVar={effectiveTargetVar}
         spatialLead={effectiveSpatialLead}
         rerunning={rerunning}
-        onSelectRun={setSelectedRunId}
-        onToggleCompare={toggleCompare}
+        onToggleRun={handleToggleRun}
+        onKeepOnlyTarget={handleKeepOnlyTarget}
         onRefreshRuns={handleRefreshRuns}
         onDeleteRun={handleDeleteRunById}
         onMoveRunFolder={handleMoveRunFolder}
@@ -380,13 +422,16 @@ export function VerificationLab({
               spatialLead={effectiveSpatialLead}
               hasCompare={hasCompare}
               allComparedRuns={allComparedRuns}
+              effectiveDiffTarget={effectiveDiffTarget}
               effectiveDiffBase={effectiveDiffBase}
               activeRegional={activeRegional}
               baseRegional={baseRegional}
               onChangeTargetVar={setTargetVar}
               onChangeActiveRegion={setActiveRegion}
               onChangeSpatialLead={setSpatialLead}
-              onChangeDiffBaseId={setDiffBaseId}
+              onChangeDiffTargetId={handleChangeDiffTargetId}
+              onChangeDiffBaseId={handleChangeDiffBaseId}
+              onSwapTargetAndBase={handleSwapTargetAndBase}
             />
 
             {activeRegional && (
@@ -399,8 +444,8 @@ export function VerificationLab({
                 activeRegion={activeRegion}
                 spatialLead={effectiveSpatialLead}
                 hasCompare={hasCompare}
-                compareEntries={compareEntries}
                 allComparedRuns={allComparedRuns}
+                effectiveDiffTarget={effectiveDiffTarget}
                 effectiveDiffBase={effectiveDiffBase}
                 activeRegional={activeRegional}
                 baseRegional={baseRegional}
@@ -423,12 +468,15 @@ export function VerificationLab({
             )}
 
             <CaseStudyPerturbationPanel
-              key={`${effectiveSelectedRunId ?? ''}:${activeVer.pack_id}`}
-              selectedRunId={effectiveSelectedRunId}
+              key={activeVer.pack_id}
+              selectedRunId={effectiveTargetId}
               activeVer={activeVer}
               activeMeta={activeMeta}
               varReport={varReport}
               targetVar={effectiveTargetVar}
+              hasCompare={hasCompare}
+              diffTarget={effectiveDiffTarget}
+              diffBase={effectiveDiffBase}
             />
           </>
         ) : null}

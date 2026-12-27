@@ -1,4 +1,4 @@
-import { Activity, BarChart3, Database, Layers, Wind } from 'lucide-react';
+import { Activity, BarChart3, Database, HelpCircle, Layers, Wind } from 'lucide-react';
 import { getResolutionSpec, type HealthInfo, type ResolutionKey } from '../types/modelIr';
 
 export type StudioTab = 'data' | 'editor' | 'train' | 'verify';
@@ -14,6 +14,8 @@ interface TopNavProps {
   savedRunsCount: number;
   fetchBadge?: string | null;
   trainBadge?: string | null;
+  quickstartOpen?: boolean;
+  onToggleQuickstart?: () => void;
 }
 
 function fmtParams(n: number): string {
@@ -33,6 +35,8 @@ export function TopNav({
   savedRunsCount,
   fetchBadge,
   trainBadge,
+  quickstartOpen,
+  onToggleQuickstart,
 }: TopNavProps) {
   const resSpec = getResolutionSpec(resolution);
   return (
@@ -110,6 +114,20 @@ export function TopNav({
               : 'API 接続中'
             : 'ローカル計算'}
         </span>
+        {onToggleQuickstart && (
+          <button
+            id="btn-nav-quickstart"
+            type="button"
+            className={`btn btn-sm ${quickstartOpen ? 'btn-primary' : ''}`}
+            style={{ padding: '4px 7px', borderRadius: 999, flexShrink: 0 }}
+            title={quickstartOpen ? 'はじめてガイドを閉じる' : 'はじめてガイドを表示'}
+            aria-label={quickstartOpen ? 'はじめてガイドを閉じる' : 'はじめてガイドを表示'}
+            aria-pressed={Boolean(quickstartOpen)}
+            onClick={onToggleQuickstart}
+          >
+            <HelpCircle size={14} />
+          </button>
+        )}
       </div>
     </header>
   );
