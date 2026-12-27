@@ -22,6 +22,7 @@ import {
 } from './api/client';
 import { DataStudio, type FetchJobState } from './components/DataStudio';
 import { ModelEditor } from './components/ModelEditor';
+import { QuickstartBanner } from './components/QuickstartBanner';
 import { TopNav, type StudioTab } from './components/TopNav';
 import { TrainForecastLab } from './components/TrainForecastLab';
 import { VerificationLab } from './components/VerificationLab';
@@ -87,6 +88,8 @@ const DEFAULT_TRAIN_CONFIG: TrainConfig = {
 };
 
 const LOCAL_MODELS_KEY = 'atmostoy_saved_models_v1';
+const QUICKSTART_DISMISSED_KEY = 'atmostoy_quickstart_dismissed_v1';
+const MAX_IR_HISTORY = 40;
 
 function loadLocalModelsFallback(): SavedModelRecord[] {
   try {
@@ -95,6 +98,14 @@ function loadLocalModelsFallback(): SavedModelRecord[] {
     return JSON.parse(raw) as SavedModelRecord[];
   } catch {
     return [];
+  }
+}
+
+function loadQuickstartDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(QUICKSTART_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
   }
 }
 
@@ -112,6 +123,9 @@ export function App() {
   const [savedModels, setSavedModels] = useState<SavedModelRecord[]>(() => loadLocalModelsFallback());
   const [lossPresets, setLossPresets] = useState<LossPresetItem[]>([]);
   const [ir, setIr] = useState<ModelIR>(() => cloneIR(BUILTIN_PRESETS[0]));
+  const [irHistory, setIrHistory] = useState<{ past: ModelIR[]; future: ModelIR[] }>({ past: [], future: [] });
+  const irHistoryRef = useRef(irHistory);
+  irHistoryRef.current = irHistory;
   const [isModelDirty, setIsModelDirty] = useState<boolean>(false);
   const [structureVersion, setStructureVersion] = useState<number>(0);
   const irRef = useRef<ModelIR>(ir);
@@ -119,6 +133,8 @@ export function App() {
   const [dataset, setDataset] = useState<DatasetConfig>(DEFAULT_DATASET);
   const [trainCfg, setTrainCfg] = useState<TrainConfig>(DEFAULT_TRAIN_CONFIG);
   const [health, setHealth] = useState<HealthInfo>({ online: false });
+  const [initialLoaded, setInitialLoaded] = useState<boolean>(false);
+  const [quickstartDismissed, setQuickstartDismissed] = useState<boolean>(() => loadQuickstartDismissed());
   const [remoteValidation, setRemoteValidation] = useState<ValidationResult | null>(null);
   const [dataEstimate, setDataEstimate] = useState<DataEstimate | null>(null);
   const [cacheInventory, setCacheInventory] = useState<CacheInventory | null>(null);
@@ -330,6 +346,7 @@ export function App() {
           attachFetchPoller(j.job_id, j.pct, j.message, j.pack_id);
         }
       }
+      if (alive) setInitialLoaded(true);
     })();
     return () => {
       alive = false;
@@ -375,22 +392,83 @@ export function App() {
     };
   }, [health.online, dataset, dataRevision]);
 
-  const handleChangeIR = useCallback((next: ModelIR, options?: { layoutOnly?: boolean }) => {
-    irRef.current = next;
-    setIr(next);
-    setIsModelDirty(true);
-    if (!options?.layoutOnly) {
-      setRemoteValidation(null);
-      setStructureVersion((v) => v + 1);
-    }
+  const pushIrHistory = useCallback((snapshot: ModelIR) => {
+    const h = irHistoryRef.current;
+    const nextHist = {
+      past: [...h.past.slice(-(MAX_IR_HISTORY - 1)), snapshot],
+      future: [] as ModelIR[],
+    };
+    irHistoryRef.current = nextHist;
+    setIrHistory(nextHist);
   }, []);
 
-  const handleSelectPreset = useCallback((preset: ModelIR) => {
-    irRef.current = preset;
+  const handleChangeIR = useCallback(
+    (next: ModelIR, options?: { layoutOnly?: boolean }) => {
+      pushIrHistory(cloneIR(irRef.current));
+      irRef.current = next;
+      setIr(next);
+      setIsModelDirty(true);
+      if (!options?.layoutOnly) {
+        setRemoteValidation(null);
+        setStructureVersion((v) => v + 1);
+      }
+    },
+    [pushIrHistory]
+  );
+
+  const handleSelectPreset = useCallback(
+    (preset: ModelIR) => {
+      pushIrHistory(cloneIR(irRef.current));
+      irRef.current = preset;
+      setRemoteValidation(null);
+      setIr(preset);
+      setIsModelDirty(false);
+      setStructureVersion((v) => v + 1);
+    },
+    [pushIrHistory]
+  );
+
+  const handleUndoIR = useCallback(() => {
+    const h = irHistoryRef.current;
+    if (h.past.length === 0) return;
+    const prevIr = h.past[h.past.length - 1];
+    const curSnapshot = cloneIR(irRef.current);
+    const nextHist = {
+      past: h.past.slice(0, -1),
+      future: [curSnapshot, ...h.future].slice(0, MAX_IR_HISTORY),
+    };
+    irHistoryRef.current = nextHist;
+    setIrHistory(nextHist);
+    irRef.current = prevIr;
+    setIr(prevIr);
     setRemoteValidation(null);
-    setIr(preset);
-    setIsModelDirty(false);
     setStructureVersion((v) => v + 1);
+  }, []);
+
+  const handleRedoIR = useCallback(() => {
+    const h = irHistoryRef.current;
+    if (h.future.length === 0) return;
+    const nextIr = h.future[0];
+    const curSnapshot = cloneIR(irRef.current);
+    const nextHist = {
+      past: [...h.past.slice(-(MAX_IR_HISTORY - 1)), curSnapshot],
+      future: h.future.slice(1),
+    };
+    irHistoryRef.current = nextHist;
+    setIrHistory(nextHist);
+    irRef.current = nextIr;
+    setIr(nextIr);
+    setRemoteValidation(null);
+    setStructureVersion((v) => v + 1);
+  }, []);
+
+  const handleDismissQuickstart = useCallback(() => {
+    setQuickstartDismissed(true);
+    try {
+      window.localStorage.setItem(QUICKSTART_DISMISSED_KEY, '1');
+    } catch {
+      // ignore storage error
+    }
   }, []);
 
   const handleSaveModel = useCallback(
@@ -520,15 +598,19 @@ export function App() {
     [localPacks]
   );
 
-  const handleLoadModelToEditor = useCallback((loadedIr: ModelIR) => {
-    const cloned = cloneIR(loadedIr);
-    irRef.current = cloned;
-    setRemoteValidation(null);
-    setIr(cloned);
-    setIsModelDirty(false);
-    setStructureVersion((v) => v + 1);
-    setActiveTab('editor');
-  }, []);
+  const handleLoadModelToEditor = useCallback(
+    (loadedIr: ModelIR) => {
+      pushIrHistory(cloneIR(irRef.current));
+      const cloned = cloneIR(loadedIr);
+      irRef.current = cloned;
+      setRemoteValidation(null);
+      setIr(cloned);
+      setIsModelDirty(false);
+      setStructureVersion((v) => v + 1);
+      setActiveTab('editor');
+    },
+    [pushIrHistory]
+  );
 
   const handleRestoreExperimentToTrain = useCallback((meta: SavedRunMeta) => {
     if (meta.ir) {
@@ -581,6 +663,8 @@ export function App() {
   }, []);
 
   const fetchBadge = fetchJob.status === 'fetching' ? `取得中 ${fetchJob.pct}%` : null;
+  const hasRealDataPack = localPacks.some((p) => p.has_arrays);
+  const showQuickstart = initialLoaded && !quickstartDismissed && savedRuns.length === 0;
 
   return (
     <div className="app-shell">
@@ -596,6 +680,19 @@ export function App() {
         fetchBadge={fetchBadge}
         trainBadge={trainBadge}
       />
+
+      {showQuickstart && (
+        <QuickstartBanner
+          activeTab={activeTab}
+          hasDataPack={hasRealDataPack}
+          hasRuns={savedRuns.length > 0}
+          isFetching={fetchJob.status === 'fetching'}
+          fetchPct={fetchJob.pct}
+          onGoTab={setActiveTab}
+          onQuickFetch={handleStartFetch}
+          onDismiss={handleDismissQuickstart}
+        />
+      )}
 
       <div className="workspace-body">
         {activeTab === 'data' && (
@@ -626,6 +723,10 @@ export function App() {
             dataset={dataset}
             validation={validation}
             health={health}
+            canUndo={irHistory.past.length > 0}
+            canRedo={irHistory.future.length > 0}
+            onUndo={handleUndoIR}
+            onRedo={handleRedoIR}
             onChangeIR={handleChangeIR}
             onSelectPreset={handleSelectPreset}
             onSaveModel={handleSaveModel}

@@ -30,10 +30,12 @@ import {
   HelpCircle,
   LayoutGrid,
   Plus,
+  Redo2,
   Save,
   Search,
   Sparkles,
   Trash2,
+  Undo2,
   UnfoldHorizontal,
   Upload,
   X,
@@ -250,6 +252,10 @@ interface ModelEditorProps {
   dataset: DatasetConfig;
   validation: ValidationResult;
   health: HealthInfo;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onChangeIR: (next: ModelIR, options?: { layoutOnly?: boolean }) => void;
   onSelectPreset: (preset: ModelIR) => void;
   onSaveModel: (ir: ModelIR, modelId?: string, folder?: string) => Promise<boolean>;
@@ -265,6 +271,10 @@ function ModelEditorInner({
   dataset,
   validation,
   health,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
   onChangeIR,
   onSelectPreset,
   onSaveModel,
@@ -303,9 +313,42 @@ function ModelEditorInner({
   const [wizHead, setWizHead] = useState<'residual' | 'direct'>('residual');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const nodeSeqRef = useRef<number>(100);
 
   const irRef = useRef(ir);
   irRef.current = ir;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (canUndo && onUndo) {
+          e.preventDefault();
+          onUndo();
+          setNotice('1つ前の状態に戻しました (Undo)');
+        }
+      } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        if (canRedo && onRedo) {
+          e.preventDefault();
+          onRedo();
+          setNotice('操作をやり直しました (Redo)');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canUndo, canRedo, onUndo, onRedo]);
 
   const modelFolders = useMemo(() => {
     const s = new Set<string>();
@@ -654,7 +697,69 @@ function ModelEditorInner({
       flash('ブロック内部を編集するには Processor 等のノードをダブルクリックしてください。');
       return;
     }
-    const id = `${op.toLowerCase().slice(0, 6)}_${Math.floor(Math.random() * 900 + 100)}`;
+    nodeSeqRef.current += 1;
+    const seq = nodeSeqRef.current;
+    const id = `${op.toLowerCase().slice(0, 6)}_${seq}`;
+
+    // If an edge is currently selected, splice the new node directly between its source and target!
+    if (selectedEdge && meta.inputs.length > 0 && meta.outputs.length > 0) {
+      const srcNode = currentGraph.nodes.find((n) => n.id === selectedEdge.source);
+      const tgtNode = currentGraph.nodes.find((n) => n.id === selectedEdge.target);
+      const srcX = srcNode?.ui.x ?? 100;
+      const srcY = srcNode?.ui.y ?? 160;
+      const tgtX = tgtNode?.ui.x ?? srcX + 260;
+      const tgtY = tgtNode?.ui.y ?? srcY;
+      const needsShift = tgtX - srcX < 460;
+      const shiftX = needsShift ? Math.max(240, 480 - (tgtX - srcX)) : 0;
+      const newX = needsShift ? srcX + 240 : Math.round((srcX + tgtX) / 2);
+      const newY = Math.round((srcY + tgtY) / 2);
+
+      const newNode: NodeSpec = {
+        id,
+        op,
+        label: meta.shortLabel,
+        params: { ...meta.defaultParams },
+        ui: { x: newX, y: newY },
+      };
+      const inHandle = meta.inputs[0]?.id ?? 'in';
+      const outHandle = meta.outputs[0]?.id ?? 'out';
+      const edgeIn: EdgeSpec = {
+        id: `e_spl_in_${seq}`,
+        source: selectedEdge.source,
+        source_handle: selectedEdge.source_handle,
+        target: id,
+        target_handle: inHandle,
+      };
+      const edgeOut: EdgeSpec = {
+        id: `e_spl_out_${seq}`,
+        source: id,
+        source_handle: outHandle,
+        target: selectedEdge.target,
+        target_handle: selectedEdge.target_handle,
+      };
+
+      updateCurrentGraph((g) => ({
+        ...g,
+        nodes: [
+          ...g.nodes.map((n) =>
+            needsShift && n.ui.x >= tgtX ? { ...n, ui: { ...n.ui, x: n.ui.x + shiftX } } : n
+          ),
+          newNode,
+        ],
+        edges: [
+          ...g.edges.filter((e) => e.id !== selectedEdge.id),
+          edgeIn,
+          edgeOut,
+        ],
+      }));
+      setSelectedEdgeId(null);
+      setSelectedNodeId(id);
+      const srcLabel = srcNode?.label ?? selectedEdge.source;
+      const tgtLabel = tgtNode?.label ?? selectedEdge.target;
+      flash(`配線 (${srcLabel} → ${tgtLabel}) の間に '${meta.shortLabel}' を割り込み挿入しました！`);
+      return;
+    }
+
     const maxX = Math.max(80, ...currentGraph.nodes.map((n) => n.ui.x));
     const newNode: NodeSpec = {
       id,
@@ -665,7 +770,7 @@ function ModelEditorInner({
     };
     updateCurrentGraph((g) => ({ ...g, nodes: [...g.nodes, newNode] }));
     setSelectedNodeId(id);
-    flash(`ノード '${meta.shortLabel}' を追加しました。ハンドルをドラッグして接続できます。`);
+    flash(`ノード '${meta.shortLabel}' を追加しました。エッジ選択中なら途中に割り込み挿入もできます。`);
   };
 
   const handleUpdateParam = (key: string, value: string | number | boolean) => {
@@ -1322,6 +1427,41 @@ function ModelEditorInner({
                     <span className="domain-chip domain-Any">Macro</span>
                   </button>
                 )}
+                {activeSubgraph && selectedEdge && (() => {
+                  const sLabel = currentGraph.nodes.find((n) => n.id === selectedEdge.source)?.label ?? selectedEdge.source;
+                  const tLabel = currentGraph.nodes.find((n) => n.id === selectedEdge.target)?.label ?? selectedEdge.target;
+                  return (
+                    <div
+                      id="palette-splice-banner"
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--dom-grid-bg)',
+                        border: '1px solid var(--dom-grid-border)',
+                        fontSize: 10.5,
+                        color: 'var(--dom-grid)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 3,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                        <strong>割り込み挿入モード</strong>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          style={{ padding: '0 4px', fontSize: 10 }}
+                          onClick={() => setSelectedEdgeId(null)}
+                        >
+                          解除
+                        </button>
+                      </div>
+                      <span className="mono" style={{ fontSize: 10, color: 'var(--ink-primary)' }}>
+                        {sLabel} → [新ノード] → {tLabel}
+                      </span>
+                    </div>
+                  );
+                })()}
                 {PALETTE_CATEGORIES.map((cat) => {
                   const ops = Object.values(NODE_CATALOG).filter(
                     (m) => m.category === cat && m.allowInSubgraph
@@ -1430,6 +1570,38 @@ function ModelEditorInner({
           </div>
 
           <div className="toolbar-actions">
+            {onUndo && (
+              <button
+                id="btn-editor-undo"
+                type="button"
+                className="btn btn-sm"
+                disabled={!canUndo}
+                title="元に戻す (Ctrl+Z)"
+                aria-label="元に戻す"
+                onClick={() => {
+                  onUndo();
+                  flash('1つ前の状態に戻しました (Undo)');
+                }}
+              >
+                <Undo2 size={12} />
+              </button>
+            )}
+            {onRedo && (
+              <button
+                id="btn-editor-redo"
+                type="button"
+                className="btn btn-sm"
+                disabled={!canRedo}
+                title="やり直す (Ctrl+Y / Ctrl+Shift+Z)"
+                aria-label="やり直す"
+                onClick={() => {
+                  onRedo();
+                  flash('操作をやり直しました (Redo)');
+                }}
+              >
+                <Redo2 size={12} />
+              </button>
+            )}
             <button
               id="btn-toggle-ln"
               type="button"
@@ -1691,10 +1863,7 @@ function ModelEditorInner({
                     id="btn-inspector-drill"
                     type="button"
                     className="btn btn-sm btn-teal"
-                    onClick={() => {
-                      setActiveSubgraph(String(selectedNode.params.ref));
-                      setSelectedNodeId(null);
-                    }}
+                    onClick={() => handleDrillDown(String(selectedNode.params.ref))}
                   >
                     内部 DAG を開く（{selectedNode.params.ref}）
                   </button>
@@ -1773,6 +1942,23 @@ function ModelEditorInner({
                   {selectedEdge.source}.{selectedEdge.source_handle} → {selectedEdge.target}.{selectedEdge.target_handle}
                 </p>
               </div>
+              {activeSubgraph && (
+                <div className="diag-card ok" style={{ gap: 5 }}>
+                  <strong>途中にノードを割り込み挿入できます</strong>
+                  <p>左の「ノードパレット」からノードをクリックすると、この配線の途中に自動で接続されます。</p>
+                  {leftTab !== 'palette' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ alignSelf: 'flex-start' }}
+                      onClick={() => setLeftTab('palette')}
+                    >
+                      <Plus size={11} />
+                      ノードパレットを開く
+                    </button>
+                  )}
+                </div>
+              )}
               <button type="button" className="btn btn-sm btn-danger" onClick={handleDeleteSelected}>
                 <Trash2 size={12} />
                 この配線を切断
