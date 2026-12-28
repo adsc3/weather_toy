@@ -313,8 +313,7 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
 
     def test_default_preset_is_unet(self) -> None:
         presets = server.load_presets()
-        self.assertGreaterEqual(len(presets), 3)
-        self.assertEqual(presets[0].name, "tiny-unet-spherical")
+        self.assertEqual([p.name for p in presets[:4]], ["UNet型", "ViT型", "GNN型", "AFNO型"])
 
     def test_patch_free_hybrid_and_new_ops_validate_codegen_and_compile(self) -> None:
         """CNN-Downsample -> GridToTokens -> MHSA -> TokensToGrid -> Depthwise ConvNeXt-style block."""
@@ -495,6 +494,87 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
         self.assertEqual(len(imp_warns), 1)
         self.assertEqual(imp_warns[0].severity, "error")
         self.assertGreater(val_impossible.estimated_rollout_min_vram_gb, 14.6)
+
+    def test_gnn_preset_and_mesh_ops_validate_codegen_and_compile(self) -> None:
+        """GNN型 preset validates across all resolutions, detects Pre-LN, generates clean PyTorch code, and enforces Mesh domain."""
+        raw = json.loads((PRESETS_DIR / "tiny_gnn.json").read_text(encoding="utf-8"))
+        gnn_ir = ModelIR.model_validate(raw)
+        self.assertEqual(gnn_ir.name, "GNN型")
+
+        ds_64 = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+        val_64 = validate_and_infer(gnn_ir, ds_64)
+        self.assertTrue(val_64.valid, val_64.errors)
+        self.assertEqual(val_64.ln_style, "pre")
+        self.assertEqual(val_64.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].domain, "Mesh")
+        self.assertEqual(val_64.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].dims, [1, 162, 128])
+        self.assertEqual(val_64.subgraph_node_shapes["gnn_block"]["mpnn"]["out"].dims, [1, 162, 128])
+        self.assertEqual(val_64.subgraph_node_shapes["mesh_decoder"]["m2g"]["out"].domain, "Grid")
+        self.assertEqual(val_64.subgraph_node_shapes["mesh_decoder"]["m2g"]["out"].dims, [1, 32, 64, 64])
+
+        # Multi-Mesh has more FLOPs than single-level mesh
+        single_ir = gnn_ir.model_copy(deep=True)
+        for n in single_ir.subgraphs["gnn_block"].nodes:
+            if n.op == "MeshGraphConv":
+                n.params["multimesh"] = False
+        val_single = validate_and_infer(single_ir, ds_64)
+        self.assertTrue(val_single.valid, val_single.errors)
+        self.assertGreater(val_64.flops_per_sample, val_single.flops_per_sample)
+
+        # Level 3 (642 vertices) and odd-lat 240x121 resolution
+        ds_240 = DatasetConfig(variables=["Z500"], history_steps=2, resolution="240x121")
+        val_240_l2 = validate_and_infer(gnn_ir, ds_240)
+        self.assertTrue(val_240_l2.valid, val_240_l2.errors)
+        self.assertIn("GNN_MESH_LEVEL_RECOMMEND", {w.code for w in val_240_l2.warnings})
+        self.assertEqual(val_240_l2.subgraph_node_shapes["mesh_decoder"]["m2g"]["out"].dims, [1, 121, 240, 64])
+
+        l3_ir = gnn_ir.model_copy(deep=True)
+        for n in l3_ir.subgraphs["mesh_encoder"].nodes:
+            if n.op == "GridToMesh":
+                n.params["mesh_level"] = 3
+        val_240_l3 = validate_and_infer(l3_ir, ds_240)
+        self.assertTrue(val_240_l3.valid, val_240_l3.errors)
+        self.assertEqual(val_240_l3.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].dims, [1, 642, 128])
+        self.assertNotIn("GNN_MESH_LEVEL_RECOMMEND", {w.code for w in val_240_l3.warnings})
+
+        # Domain guard: connecting Grid directly to MeshGraphConv must fail validation
+        bad_ir = gnn_ir.model_copy(deep=True)
+        bad_ir.subgraphs["mesh_encoder"].nodes = [
+            NodeSpec(id="min", op="Input", params={"port": "in"}),
+            NodeSpec(id="lin", op="Linear", params={"out_dim": 128}),
+            NodeSpec(id="mout", op="Output", params={"port": "out"}),
+        ]
+        bad_ir.subgraphs["mesh_encoder"].edges = [
+            EdgeSpec(id="e1", source="min", source_handle="out", target="lin", target_handle="in"),
+            EdgeSpec(id="e2", source="lin", source_handle="out", target="mout", target_handle="in"),
+        ]
+        val_bad = validate_and_infer(bad_ir, ds_64)
+        self.assertFalse(val_bad.valid)
+        self.assertTrue(any("Mesh 入力が必要" in err for err in val_bad.errors))
+
+        # Standalone PyTorch codegen must be valid Python with Pure-PyTorch icosahedron GNN ops
+        code = generate_pytorch_code(gnn_ir, ds_64)
+        ast.parse(code)
+        self.assertIn("class GNN(nn.Module):", code)
+        self.assertIn("def build_icosahedron_mesh(", code)
+        self.assertIn("GridToMesh(", code)
+        self.assertIn("MeshGraphConv(128, mesh_level=2, multimesh=True, aggr='mean')", code)
+        self.assertIn("MeshToGrid(128, 64, mesh_level=2, k_neighbors=3, lat=32, lon=64)", code)
+
+        # If PyTorch is installed, compile & run real forward + backward + exact param count check
+        if server.TORCH_AVAILABLE:
+            import torch
+            from weather_toy.graph.compiler import compile_model, real_dry_run
+
+            dry = real_dry_run(gnn_ir, ds_64)
+            self.assertTrue(dry["torch_verified"])
+            self.assertFalse(dry["has_nan"])
+            self.assertEqual(dry["output_shape"], [2, 32, 64, 1])
+            self.assertEqual(dry["actual_params"], val_64.total_params)
+
+            model_240 = compile_model(l3_ir, ds_240)
+            c_in = val_240_l3.macro_node_shapes["in"]["x"].dims[-1]
+            y_240 = model_240(torch.randn(1, 121, 240, c_in), torch.randn(1, 121, 240, 1))
+            self.assertEqual(tuple(y_240.shape), (1, 121, 240, 1))
 
 
 if __name__ == "__main__":

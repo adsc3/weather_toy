@@ -1,6 +1,6 @@
 {
   "schema_version": "0.1",
-  "name": "tiny-afno-spectral",
+  "name": "AFNO型",
   "description": "FourCastNet 系 2D FFT スペクトル混合（AFNO/FNO）。全地球の周期境界を自然に扱う高速モデル。",
   "macro_graph": {
     "nodes": [

@@ -344,6 +344,293 @@ class MLP(nn.Module):
         return self.fc2(h)
 
 
+def icosahedron_node_count(level: int) -> int:
+    lvl = max(0, min(4, int(level)))
+    return 10 * (4**lvl) + 2
+
+
+def infer_icosahedron_level(num_nodes: int) -> int:
+    for lvl in (0, 1, 2, 3, 4):
+        if icosahedron_node_count(lvl) == num_nodes:
+            return lvl
+    raise ValueError(
+        f"Unsupported icosahedral mesh vertex count {num_nodes} (expected 42, 162, or 642)."
+    )
+
+
+def build_icosahedron_mesh(
+    level: int = 2,
+    multimesh: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build unit-sphere subdivided icosahedral (multi-)mesh in pure PyTorch.
+
+    Returns:
+        mesh_xyz: [V, 3] unit-sphere coordinates
+        src_idx:  [E] directed source vertex indices
+        dst_idx:  [E] directed target vertex indices
+        edge_attr:[E, 4] relative geometric features (dx, dy, dz, chord_dist)
+    """
+    lvl = max(1, min(3, int(level)))
+    phi = (1.0 + math.sqrt(5.0)) / 2.0
+    raw_verts = [
+        (-1.0, phi, 0.0), (1.0, phi, 0.0), (-1.0, -phi, 0.0), (1.0, -phi, 0.0),
+        (0.0, -1.0, phi), (0.0, 1.0, phi), (0.0, -1.0, -phi), (0.0, 1.0, -phi),
+        (phi, 0.0, -1.0), (phi, 0.0, 1.0), (-phi, 0.0, -1.0), (-phi, 0.0, 1.0),
+    ]
+    verts: list[tuple[float, float, float]] = []
+    for vx, vy, vz in raw_verts:
+        nrm = math.sqrt(vx * vx + vy * vy + vz * vz)
+        verts.append((vx / nrm, vy / nrm, vz / nrm))
+
+    faces: list[tuple[int, int, int]] = [
+        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+    ]
+
+    all_undir: set[tuple[int, int]] = set()
+    mid_cache: dict[tuple[int, int], int] = {}
+
+    def _midpoint(u: int, v: int) -> int:
+        key = (u, v) if u < v else (v, u)
+        cached = mid_cache.get(key)
+        if cached is not None:
+            return cached
+        ux, uy, uz = verts[u]
+        vx, vy, vz = verts[v]
+        mx, my, mz = ux + vx, uy + vy, uz + vz
+        nrm = math.sqrt(mx * mx + my * my + mz * mz)
+        idx = len(verts)
+        verts.append((mx / nrm, my / nrm, mz / nrm))
+        mid_cache[key] = idx
+        return idx
+
+    for step in range(lvl + 1):
+        cur_edges: set[tuple[int, int]] = set()
+        for a, b, c in faces:
+            cur_edges.add((a, b) if a < b else (b, a))
+            cur_edges.add((b, c) if b < c else (c, b))
+            cur_edges.add((c, a) if c < a else (a, c))
+        if multimesh:
+            all_undir.update(cur_edges)
+        else:
+            all_undir = cur_edges
+        if step < lvl:
+            next_faces: list[tuple[int, int, int]] = []
+            for a, b, c in faces:
+                ab = _midpoint(a, b)
+                bc = _midpoint(b, c)
+                ca = _midpoint(c, a)
+                next_faces.append((a, ab, ca))
+                next_faces.append((b, bc, ab))
+                next_faces.append((c, ca, bc))
+                next_faces.append((ab, bc, ca))
+            faces = next_faces
+
+    sorted_undir = sorted(all_undir)
+    src_list: list[int] = []
+    dst_list: list[int] = []
+    for u, v in sorted_undir:
+        src_list.append(u)
+        dst_list.append(v)
+        src_list.append(v)
+        dst_list.append(u)
+
+    mesh_xyz = torch.tensor(verts, dtype=torch.float32)
+    src_idx = torch.tensor(src_list, dtype=torch.long)
+    dst_idx = torch.tensor(dst_list, dtype=torch.long)
+    delta = mesh_xyz[dst_idx] - mesh_xyz[src_idx]
+    dist = delta.norm(dim=-1, keepdim=True)
+    edge_attr = torch.cat([delta, dist], dim=-1)
+    return mesh_xyz, src_idx, dst_idx, edge_attr
+
+
+def grid_unit_xyz(lat: int, lon: int) -> torch.Tensor:
+    """Compute unit-sphere 3D Cartesian coordinates [lat*lon, 3] for an equiangular lat-lon grid."""
+    if lat % 2 == 1:
+        lats = torch.linspace(-0.5 * math.pi, 0.5 * math.pi, lat, dtype=torch.float32)
+    else:
+        step = math.pi / lat
+        lats = torch.linspace(-0.5 * math.pi + 0.5 * step, 0.5 * math.pi - 0.5 * step, lat, dtype=torch.float32)
+    lons = torch.arange(lon, dtype=torch.float32) * (2.0 * math.pi / lon)
+    lat_g = lats[:, None].expand(lat, lon)
+    lon_g = lons[None, :].expand(lat, lon)
+    cos_lat = torch.cos(lat_g)
+    x = cos_lat * torch.cos(lon_g)
+    y = cos_lat * torch.sin(lon_g)
+    z = torch.sin(lat_g)
+    return torch.stack([x, y, z], dim=-1).reshape(lat * lon, 3)
+
+
+class GridToMesh(nn.Module):
+    """GraphCast-style bipartite encoder: Lat-Lon Grid [B, H, W, C] -> Icosahedral Mesh [B, V, D]."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        embed_dim: int = 128,
+        mesh_level: int = 2,
+        k_neighbors: int = 3,
+        lat: int = 32,
+        lon: int = 64,
+    ) -> None:
+        super().__init__()
+        self.mesh_level = max(1, min(3, int(mesh_level)))
+        self.embed_dim = int(embed_dim)
+        self.lat = int(lat)
+        self.lon = int(lon)
+
+        mesh_xyz, _, _, _ = build_icosahedron_mesh(self.mesh_level, multimesh=False)
+        grid_xyz = grid_unit_xyz(self.lat, self.lon)
+        num_nodes = mesh_xyz.shape[0]
+        self.num_nodes = num_nodes
+        k = max(1, min(int(k_neighbors), num_nodes))
+        self.k_neighbors = k
+
+        # Connect each grid cell to its k nearest icosahedral mesh vertices
+        sim = grid_xyz @ mesh_xyz.T  # [G, V]
+        _, topk_m = torch.topk(sim, k=k, dim=1)  # [G, k]
+        g_idx = torch.arange(self.lat * self.lon, dtype=torch.long)[:, None].expand(-1, k).reshape(-1)
+        m_idx = topk_m.reshape(-1)
+
+        # Ensure every mesh vertex has at least 1 incoming grid edge
+        in_deg = torch.bincount(m_idx, minlength=num_nodes)
+        orphans = torch.nonzero(in_deg == 0, as_tuple=False).reshape(-1)
+        if orphans.numel() > 0:
+            nearest_g = torch.argmax(sim[:, orphans], dim=0)
+            g_idx = torch.cat([g_idx, nearest_g], dim=0)
+            m_idx = torch.cat([m_idx, orphans], dim=0)
+            in_deg = torch.bincount(m_idx, minlength=num_nodes)
+
+        delta = mesh_xyz[m_idx] - grid_xyz[g_idx]
+        dist = delta.norm(dim=-1, keepdim=True)
+        edge_attr = torch.cat([delta, dist], dim=-1)
+        deg_inv = (1.0 / in_deg.float().clamp(min=1.0)).reshape(1, num_nodes, 1)
+
+        self.register_buffer("mesh_xyz", mesh_xyz)
+        self.register_buffer("src_idx", g_idx)
+        self.register_buffer("dst_idx", m_idx)
+        self.register_buffer("edge_attr", edge_attr)
+        self.register_buffer("deg_inv", deg_inv)
+
+        self.grid_proj = nn.Linear(in_dim, self.embed_dim)
+        self.edge_proj = nn.Linear(4, self.embed_dim)
+        self.msg_proj = nn.Linear(self.embed_dim, self.embed_dim)
+        self.mesh_pos_proj = nn.Linear(3, self.embed_dim)
+        self.node_proj = nn.Linear(self.embed_dim, self.embed_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, h, w, c = x.shape
+        g = self.grid_proj(x.reshape(b, h * w, c))
+        e = self.edge_proj(self.edge_attr)
+        msg = self.msg_proj(F.silu(g[:, self.src_idx, :] + e.unsqueeze(0)))
+        agg = torch.zeros(b, self.num_nodes, self.embed_dim, device=x.device, dtype=msg.dtype)
+        agg.index_add_(1, self.dst_idx, msg)
+        agg = agg * self.deg_inv.to(msg.dtype)
+        m_pos = self.mesh_pos_proj(self.mesh_xyz).unsqueeze(0)
+        return self.node_proj(F.silu(agg + m_pos))
+
+
+class MeshGraphConv(nn.Module):
+    """Pure-PyTorch GraphCast-style multi-mesh message passing layer on [B, V, D]."""
+
+    def __init__(
+        self,
+        dim: int,
+        mesh_level: int = 2,
+        multimesh: bool = True,
+        aggr: str = "mean",
+    ) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.mesh_level = max(1, min(3, int(mesh_level)))
+        self.multimesh = bool(multimesh)
+        self.aggr = str(aggr) if str(aggr) in ("mean", "sum") else "mean"
+
+        mesh_xyz, src_idx, dst_idx, edge_attr = build_icosahedron_mesh(
+            self.mesh_level, multimesh=self.multimesh
+        )
+        num_nodes = mesh_xyz.shape[0]
+        self.num_nodes = num_nodes
+        in_deg = torch.bincount(dst_idx, minlength=num_nodes).float().clamp(min=1.0)
+        deg_inv = (1.0 / in_deg).reshape(1, num_nodes, 1)
+
+        self.register_buffer("src_idx", src_idx)
+        self.register_buffer("dst_idx", dst_idx)
+        self.register_buffer("edge_attr", edge_attr)
+        self.register_buffer("deg_inv", deg_inv)
+
+        # Factored edge MLP: W_src h_u + W_dst h_v + W_e e_uv (identical to Linear(2D+4, D) with lower VRAM)
+        self.src_proj = nn.Linear(self.dim, self.dim)
+        self.dst_proj = nn.Linear(self.dim, self.dim, bias=False)
+        self.edge_proj = nn.Linear(4, self.dim)
+        self.msg_proj = nn.Linear(self.dim, self.dim)
+        self.node_fc1 = nn.Linear(self.dim * 2, self.dim)
+        self.node_fc2 = nn.Linear(self.dim, self.dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, v, d = x.shape
+        u = self.src_proj(x)
+        w = self.dst_proj(x)
+        e = self.edge_proj(self.edge_attr)
+        msg = self.msg_proj(F.silu(u[:, self.src_idx, :] + w[:, self.dst_idx, :] + e.unsqueeze(0)))
+        agg = torch.zeros(b, v, d, device=x.device, dtype=msg.dtype)
+        agg.index_add_(1, self.dst_idx, msg)
+        if self.aggr == "mean":
+            agg = agg * self.deg_inv.to(msg.dtype)
+        return self.node_fc2(F.silu(self.node_fc1(torch.cat([x, agg], dim=-1))))
+
+
+class MeshToGrid(nn.Module):
+    """GraphCast-style bipartite decoder: Icosahedral Mesh [B, V, D] -> Lat-Lon Grid [B, Lat, Lon, out_dim]."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int = 64,
+        mesh_level: int = 2,
+        k_neighbors: int = 3,
+        lat: int = 32,
+        lon: int = 64,
+    ) -> None:
+        super().__init__()
+        self.mesh_level = max(1, min(3, int(mesh_level)))
+        self.out_dim = int(out_dim)
+        self.lat = int(lat)
+        self.lon = int(lon)
+
+        mesh_xyz, _, _, _ = build_icosahedron_mesh(self.mesh_level, multimesh=False)
+        grid_xyz = grid_unit_xyz(self.lat, self.lon)
+        num_nodes = mesh_xyz.shape[0]
+        k = max(1, min(int(k_neighbors), num_nodes))
+        self.k_neighbors = k
+
+        sim = grid_xyz @ mesh_xyz.T  # [G, V]
+        _, mesh_idx = torch.topk(sim, k=k, dim=1)  # [G, k]
+        delta = grid_xyz[:, None, :] - mesh_xyz[mesh_idx]  # [G, k, 3]
+        dist = delta.norm(dim=-1, keepdim=True)  # [G, k, 1]
+        edge_attr = torch.cat([delta, dist], dim=-1)  # [G, k, 4]
+        inv_d = 1.0 / (dist.squeeze(-1) + 1e-3)
+        dist_weights = inv_d / inv_d.sum(dim=-1, keepdim=True)  # [G, k]
+
+        self.register_buffer("mesh_idx", mesh_idx)
+        self.register_buffer("edge_attr", edge_attr)
+        self.register_buffer("dist_weights", dist_weights)
+
+        self.mesh_proj = nn.Linear(in_dim, self.out_dim)
+        self.edge_proj = nn.Linear(4, self.out_dim)
+        self.out_proj = nn.Linear(self.out_dim, self.out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b = x.shape[0]
+        u = self.mesh_proj(x)
+        e = self.edge_proj(self.edge_attr)
+        msg = F.silu(u[:, self.mesh_idx, :] + e.unsqueeze(0))
+        agg = (msg * self.dist_weights[None, :, :, None].to(msg.dtype)).sum(dim=2)
+        return self.out_proj(agg).reshape(b, self.lat, self.lon, self.out_dim)
+
+
 class ForecastHead(nn.Module):
     def __init__(
         self,

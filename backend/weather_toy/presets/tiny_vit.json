@@ -1,6 +1,6 @@
 {
   "schema_version": "0.1",
-  "name": "tiny-vit-z500",
+  "name": "ViT型",
   "description": "ClimaX / Pangu 系パッチ Transformer。Pre-LN 構成・2×2 パッチ（512トークン）・残差予測。",
   "macro_graph": {
     "nodes": [

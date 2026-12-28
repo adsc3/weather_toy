@@ -14,8 +14,28 @@ import {
   type ValidationResult,
 } from '../types/modelIr';
 
+function icoNodes(level: number): number {
+  const lvl = Math.max(1, Math.min(3, Math.round(level)));
+  return 10 * 4 ** lvl + 2;
+}
+
+function icoEdges(level: number, multimesh: boolean): number {
+  const lvl = Math.max(1, Math.min(3, Math.round(level)));
+  return multimesh ? 20 * (4 ** (lvl + 1) - 1) : 60 * 4 ** lvl;
+}
+
+function inferIcoLevel(numNodes: number): number | null {
+  for (const lvl of [1, 2, 3]) {
+    if (icoNodes(lvl) === numNodes) return lvl;
+  }
+  return null;
+}
+
 function fmt(domain: SpatialDomain, dims: number[]): TensorShapeInfo {
-  const label = domain === 'Tokens' ? `[B, ${dims[1]}, ${dims[2]}]` : `[B, ${dims[1]}, ${dims[2]}, ${dims[3]}]`;
+  const label =
+    domain === 'Tokens' || domain === 'Mesh'
+      ? `[B, ${dims[1]}, ${dims[2]}]`
+      : `[B, ${dims[1]}, ${dims[2]}, ${dims[3]}]`;
   return { domain, dims, label };
 }
 
@@ -27,7 +47,7 @@ function inputChannels(ds: DatasetConfig): [number, number] {
 }
 
 function spatialSize(sh: TensorShapeInfo): number {
-  return sh.domain === 'Tokens' ? sh.dims[1] : sh.dims[1] * sh.dims[2];
+  return sh.domain === 'Tokens' || sh.domain === 'Mesh' ? sh.dims[1] : sh.dims[1] * sh.dims[2];
 }
 
 /** Update patch_size on all PatchEmbed & Unpatchify nodes across macro & subgraphs. */
@@ -99,7 +119,7 @@ function detectLnStyle(graph: GraphSpec): 'pre' | 'post' | 'mixed' | 'none' {
     out.set(e.source, [...(out.get(e.source) ?? []), e.target]);
   }
   const normOps = new Set(['LayerNorm', 'RMSNorm', 'GroupNorm']);
-  const mixerOps = new Set(['MultiHeadSelfAttention', 'CircularConv2d', 'SpectralConv2d', 'MLP']);
+  const mixerOps = new Set(['MultiHeadSelfAttention', 'CircularConv2d', 'SpectralConv2d', 'MeshGraphConv', 'MLP']);
   const addOps = new Set(['Add', 'LayerScaleAdd']);
 
   let preHits = 0;
@@ -346,10 +366,59 @@ function inferOp(
       return { outs: { out: fmt('Grid', [1, inp.dims[1], inp.dims[2], od]) }, params, flops, errs };
     }
     case 'SpectralConv2d': {
-      if (inp.domain === 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] SpectralConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
+      if (inp.domain === 'Tokens' || inp.domain === 'Mesh') {
+        const bridge = inp.domain === 'Mesh' ? 'Mesh→Grid (MeshToGrid)' : 'Unpatchify または Tokens→Grid';
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] SpectralConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に ${bridge} を挟んでください。`] };
+      }
       const hidden = Math.max(16, Number(p.hidden_dim ?? dIn));
       const params = Math.max(2 * dIn * dIn, 2 * dIn * hidden);
       return { outs: { out: inp }, params, flops: 2 * inp.dims[1] * inp.dims[2] * dIn * dIn, errs };
+    }
+    case 'GridToMesh': {
+      if (inp.domain !== 'Grid') {
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridToMesh は Grid 入力が必要です（現在: ${inp.domain}）。`] };
+      }
+      const lvl = Math.max(1, Math.min(3, Math.round(Number(p.mesh_level ?? 2))));
+      const ed = Number(p.embed_dim ?? 128);
+      const k = Math.max(1, Math.min(6, Math.round(Number(p.k_neighbors ?? 3))));
+      const h = inp.dims[1];
+      const w = inp.dims[2];
+      const v = icoNodes(lvl);
+      const eG2m = h * w * Math.min(k, v);
+      const params = dIn * ed + 2 * ed * ed + 12 * ed;
+      const flops = 2 * (h * w * dIn * ed + eG2m * ed * ed + v * ed * ed);
+      return { outs: { out: fmt('Mesh', [1, v, ed]) }, params, flops, errs };
+    }
+    case 'MeshGraphConv': {
+      if (inp.domain !== 'Mesh') {
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] MeshGraphConv は Mesh 入力が必要です（現在: ${inp.domain}）。手前に Grid→Mesh (GridToMesh) を挟んでください。`] };
+      }
+      const v = inp.dims[1];
+      const lvl = inferIcoLevel(v);
+      if (lvl === null) {
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Mesh 頂点数 ${v} が正二十面体メッシュ（42 / 162 / 642）と一致しません。`] };
+      }
+      const multimesh = p.multimesh === undefined ? true : Boolean(p.multimesh);
+      const e = icoEdges(lvl, multimesh);
+      const params = 6 * dIn * dIn + 9 * dIn;
+      const flops = 2 * (2 * v * dIn * dIn + e * dIn * dIn + 3 * v * dIn * dIn);
+      return { outs: { out: inp }, params, flops, errs };
+    }
+    case 'MeshToGrid': {
+      if (inp.domain !== 'Mesh') {
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] MeshToGrid は Mesh 入力が必要です（現在: ${inp.domain}）。`] };
+      }
+      const v = inp.dims[1];
+      const lvl = inferIcoLevel(v);
+      if (lvl === null) {
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] Mesh 頂点数 ${v} が正二十面体メッシュ（42 / 162 / 642）と一致しません。`] };
+      }
+      const od = Number(p.out_dim ?? (dIn >= 64 ? Math.floor(dIn / 2) : dIn));
+      const k = Math.max(1, Math.min(6, Math.round(Number(p.k_neighbors ?? 3))));
+      const g = latSize * lonSize;
+      const params = dIn * od + od * od + 7 * od;
+      const flops = 2 * (v * dIn * od + g * od * od + g * Math.min(k, v) * od);
+      return { outs: { out: fmt('Grid', [1, latSize, lonSize, od]) }, params, flops, errs };
     }
     case 'MLP': {
       const ratio = Number(p.ratio ?? 4);
@@ -386,6 +455,28 @@ function estimateOpActBytes(
     const d = inp.dims[inp.dims.length - 1];
     const heads = Math.max(1, Number(p.heads ?? 4));
     return 12 * nTok * d + 6 * heads * nTok * nTok;
+  }
+  if (op === 'GridToMesh' && inp && out) {
+    const h = inp.dims[1];
+    const w = inp.dims[2];
+    const d = out.dims[out.dims.length - 1];
+    const k = Math.max(1, Math.min(6, Math.round(Number(p.k_neighbors ?? 3))));
+    const eG2m = h * w * k;
+    return 2 * (inElems + outElems + 2 * eG2m * d);
+  }
+  if (op === 'MeshGraphConv' && inp && inp.domain === 'Mesh') {
+    const v = inp.dims[1];
+    const d = inp.dims[inp.dims.length - 1];
+    const lvl = inferIcoLevel(v) ?? 2;
+    const multimesh = p.multimesh === undefined ? true : Boolean(p.multimesh);
+    const e = icoEdges(lvl, multimesh);
+    return 2 * (5 * v * d + 2 * e * d);
+  }
+  if (op === 'MeshToGrid' && inp && out) {
+    const g = out.dims[1] * out.dims[2];
+    const d = out.dims[out.dims.length - 1];
+    const k = Math.max(1, Math.min(6, Math.round(Number(p.k_neighbors ?? 3))));
+    return 2 * (inElems + outElems + g * k * d);
   }
   if (op === 'MLP' && inp) {
     const d = inp.dims[inp.dims.length - 1];
@@ -525,7 +616,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
         if (st !== 'none') lnStyles.push(st);
         if (st === 'post' && rep >= 3) {
           for (const d of localDiags) {
-            if (['LayerNorm', 'RMSNorm', 'MultiHeadSelfAttention', 'CircularConv2d'].includes(d.op)) {
+            if (['LayerNorm', 'RMSNorm', 'MultiHeadSelfAttention', 'CircularConv2d', 'MeshGraphConv'].includes(d.op)) {
               d.grad_norm = Number((2.1 + 0.25 * rep).toFixed(2));
               d.grad_health = 'warn';
             }
@@ -673,6 +764,18 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
         });
         vitWarnEmitted = true;
       }
+    } else if (node.op === 'GridToMesh') {
+      const lvl = Math.max(1, Math.min(3, Math.round(Number(node.params.mesh_level ?? 2))));
+      if (latSize >= 120 && lvl < 3) {
+        warnings.push({
+          severity: 'info',
+          code: 'GNN_MESH_LEVEL_RECOMMEND',
+          title: '高解像度では正二十面体 Level 3 (642頂点) もおすすめ',
+          message: `${lonSize}×${latSize} 格子に対して現在 mesh_level=${lvl}（${icoNodes(lvl)} 頂点）です。このまま高速に学習できますが、細かい総観スケールを表現したい場合は Level 3（642 頂点）へ上げることも検討してください。`,
+          scope,
+          node_id: node.id,
+        });
+      }
     } else if (node.op === 'GridDownsample') {
       const sc = Math.max(2, Number(node.params.scale ?? 2));
       if (latSize % sc !== 0 || lonSize % sc !== 0) oddPadTriggered = true;
@@ -815,7 +918,7 @@ export function autoLayoutGraph(graph: GraphSpec): GraphSpec {
 export function togglePrePostLN(graph: GraphSpec): { graph: GraphSpec; switchedTo: 'pre' | 'post' | null } {
   const style = detectLnStyle(graph);
   const normOps = new Set(['LayerNorm', 'RMSNorm', 'GroupNorm']);
-  const mixerOps = new Set(['MultiHeadSelfAttention', 'CircularConv2d', 'SpectralConv2d', 'MLP']);
+  const mixerOps = new Set(['MultiHeadSelfAttention', 'CircularConv2d', 'SpectralConv2d', 'MeshGraphConv', 'MLP']);
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
 
   // Find simple patterns (x -> ln -> mixer -> add(a:x, b:mixer) -> y)

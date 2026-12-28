@@ -20,6 +20,7 @@ export type DomainKind = SpatialDomain | 'Any';
 export const DOMAIN_EDGE_COLOR: Record<DomainKind, string> = {
   Grid: '#0b66a3', // CUD / Okabe-Ito Blue
   Tokens: '#b45d00', // CUD / Okabe-Ito Warm Orange
+  Mesh: '#007a5a', // CUD / Okabe-Ito Bluish Green
   Spectral: '#8e3572', // CUD Reddish-Purple
   Any: '#52657a', // Neutral Slate
 };
@@ -268,6 +269,52 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     allowInSubgraph: true,
     description: 'Tokens [B, H×W, D] を 2D Grid [B, H, W, D] へ純粋 Reshape 復元します。',
   },
+  GridToMesh: {
+    op: 'GridToMesh',
+    category: '空間変換',
+    shortLabel: 'Grid→Mesh',
+    domain: 'Grid',
+    inDomain: 'Grid',
+    outDomain: 'Mesh',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { mesh_level: 2, embed_dim: 128, k_neighbors: 3 },
+    paramFields: [
+      {
+        key: 'mesh_level',
+        label: '正二十面体細分割レベル',
+        type: 'select',
+        options: [
+          { value: 1, label: 'Level 1（42 頂点・超軽量）' },
+          { value: 2, label: 'Level 2（162 頂点・64×32 推奨）' },
+          { value: 3, label: 'Level 3（642 頂点・高解像度向け）' },
+        ],
+      },
+      { key: 'embed_dim', label: '埋め込み次元 D', type: 'number', min: 32, max: 512, step: 32 },
+      { key: 'k_neighbors', label: '接続近傍数 k', type: 'number', min: 1, max: 6, step: 1 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '緯度経度 Grid [B, H, W, D] を単位球上の正二十面体メッシュ Mesh [B, V, D] へ射影します（GraphCast Encoder）。',
+  },
+  MeshToGrid: {
+    op: 'MeshToGrid',
+    category: '空間変換',
+    shortLabel: 'Mesh→Grid',
+    domain: 'Mesh',
+    inDomain: 'Mesh',
+    outDomain: 'Grid',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { out_dim: 64, k_neighbors: 3 },
+    paramFields: [
+      { key: 'out_dim', label: '出力チャネル D', type: 'number', min: 16, max: 256, step: 16 },
+      { key: 'k_neighbors', label: '参照近傍数 k', type: 'number', min: 1, max: 6, step: 1 },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '正二十面体メッシュ Mesh [B, V, D] を距離重み付き Message Passing で緯度経度 Grid [B, Lat, Lon, D] へ復元します（GraphCast Decoder）。',
+  },
   GridDownsample: {
     op: 'GridDownsample',
     category: '空間変換',
@@ -430,6 +477,30 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     allowInSubgraph: true,
     description: '2D FFT 空間で全地球の波数成分を混合（AFNO/FNO 系）。',
   },
+  MeshGraphConv: {
+    op: 'MeshGraphConv',
+    category: '空間ミキサー',
+    shortLabel: 'MeshGraphConv',
+    domain: 'Mesh',
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'out' }],
+    defaultParams: { multimesh: true, aggr: 'mean' },
+    paramFields: [
+      { key: 'multimesh', label: 'Multi-Mesh（階層長距離エッジ）', type: 'boolean' },
+      {
+        key: 'aggr',
+        label: '集約方式',
+        type: 'select',
+        options: [
+          { value: 'mean', label: 'mean（平均・安定）' },
+          { value: 'sum', label: 'sum（総和）' },
+        ],
+      },
+    ],
+    allowInMacro: false,
+    allowInSubgraph: true,
+    description: '球面正二十面体メッシュ上で Message Passing を行う GNN 層（GraphCast Processor・メッシュ細分割レベルは入力から自動追従）。',
+  },
   Activation: {
     op: 'Activation',
     category: 'チャネル変換',
@@ -562,6 +633,17 @@ export function formatParamSummary(op: string, params: Record<string, string | n
       return `Reshape · pos=${params.pos_embed ?? 'sin2d'}`;
     case 'TokensToGrid':
       return params.scale_div && params.scale_div !== 'auto' ? `Reshape · ÷${params.scale_div}` : 'Reshape · auto';
+    case 'GridToMesh': {
+      const lvl = Math.max(1, Math.min(3, Math.round(Number(params.mesh_level ?? 2))));
+      const v = 10 * 4 ** lvl + 2;
+      return `Ico L${lvl} (${v}v) · D=${params.embed_dim ?? 128} · k=${params.k_neighbors ?? 3}`;
+    }
+    case 'MeshGraphConv': {
+      const mm = params.multimesh === undefined ? true : Boolean(params.multimesh);
+      return `${mm ? 'Multi-Mesh' : 'Single-Mesh'} · ${params.aggr ?? 'mean'}`;
+    }
+    case 'MeshToGrid':
+      return `→ D=${params.out_dim ?? 64} · k=${params.k_neighbors ?? 3}`;
     case 'Activation':
       return String(params.act ?? 'gelu').toUpperCase();
     case 'Dropout':

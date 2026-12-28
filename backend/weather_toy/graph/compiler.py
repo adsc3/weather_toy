@@ -12,17 +12,21 @@ from .ops import (
     CircularConv2d,
     ForecastHead,
     GridDownsample,
+    GridToMesh,
     GridToTokens,
     GridUpsample,
     GroupNormCL,
     LayerScaleAdd,
     MLP,
+    MeshGraphConv,
+    MeshToGrid,
     MultiHeadSelfAttention,
     PatchEmbed,
     RMSNorm,
     SpectralConv2d,
     TokensToGrid,
     Unpatchify,
+    infer_icosahedron_level,
 )
 from .schema import (
     LAT_SIZE,
@@ -92,6 +96,43 @@ def _build_primitive_module(
         out_h = out_shape.dims[1] if (out_shape is not None and out_shape.domain == "Grid") else lat_size
         out_w = out_shape.dims[2] if (out_shape is not None and out_shape.domain == "Grid") else lon_size
         return TokensToGrid(lat=out_h, lon=out_w)
+    if op == "GridToMesh":
+        in_h = in_shape.dims[1] if (in_shape is not None and in_shape.domain == "Grid") else lat_size
+        in_w = in_shape.dims[2] if (in_shape is not None and in_shape.domain == "Grid") else lon_size
+        return GridToMesh(
+            in_dim=in_dim,
+            embed_dim=int(p.get("embed_dim", 128)),
+            mesh_level=int(p.get("mesh_level", 2)),
+            k_neighbors=int(p.get("k_neighbors", 3)),
+            lat=in_h,
+            lon=in_w,
+        )
+    if op == "MeshGraphConv":
+        lvl = (
+            infer_icosahedron_level(in_shape.dims[1])
+            if (in_shape is not None and in_shape.domain == "Mesh")
+            else int(p.get("mesh_level", 2))
+        )
+        return MeshGraphConv(
+            dim=in_dim,
+            mesh_level=lvl,
+            multimesh=bool(p.get("multimesh", True)),
+            aggr=str(p.get("aggr", "mean")),
+        )
+    if op == "MeshToGrid":
+        lvl = (
+            infer_icosahedron_level(in_shape.dims[1])
+            if (in_shape is not None and in_shape.domain == "Mesh")
+            else int(p.get("mesh_level", 2))
+        )
+        return MeshToGrid(
+            in_dim=in_dim,
+            out_dim=int(p.get("out_dim", out_dim)),
+            mesh_level=lvl,
+            k_neighbors=int(p.get("k_neighbors", 3)),
+            lat=lat_size,
+            lon=lon_size,
+        )
     if op == "GridDownsample":
         return GridDownsample(in_dim, int(p.get("out_dim", in_dim)), scale=int(p.get("scale", 2)))
     if op == "GridUpsample":

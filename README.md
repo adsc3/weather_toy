@@ -2,7 +2,7 @@
 
 **AtmosToy Studio** は、全球 `64×32` (5.625°) / `128×64` (2.8125°) / `240×121` (1.5°) の WeatherBench 2 ERA5 格子スケールで AI 気象モデル（Encoder–Processor–Decoder）を **GUI 上のノード操作で自由に組み替え、本物の ERA5 データ取得・PyTorch 実学習・WeatherBench 準拠の Forecast Verification まで完結できる教育向け OSS サンドボックス（MIT ライセンス）** です。
 
-> **English Summary:** An MIT-licensed, browser-based educational sandbox for fetching real WeatherBench 2 ERA5 reanalysis & climatology data (`64×32`, `128×64`, `240×121`), editing Encoder–Processor–Decoder DAG architectures visually (`Tiny-ViT`, `Tiny-UNet`, `Tiny-AFNO`), training them dynamically in Pure PyTorch, and running full meteorological forecast verification.
+> **English Summary:** An MIT-licensed, browser-based educational sandbox for fetching real WeatherBench 2 ERA5 reanalysis & climatology data (`64×32`, `128×64`, `240×121`), editing Encoder–Processor–Decoder DAG architectures visually (`UNet`, `ViT`, spherical multi-mesh `GNN`, `AFNO`), training them dynamically in Pure PyTorch, and running full meteorological forecast verification.
 
 ---
 
@@ -13,8 +13,8 @@
    - 変数×年ごとの共有差分キャッシュ、単位変換（Z500 → `m`, MSLP → `hPa` 等）・カスタム ERA5 要素追加・**Train 期間のみの標準化統計量算出**による時間リーク防止
    - 取得済みデータパックの本物の ERA5 天気図（等高度線・海岸線・実日時）プレビュー
 2. **Model Editor（2階層ノードベース DAG エディタ）**
-   - マクロ構造（`WeatherInput → Encoder → Processor(×N) → Decoder → ForecastHead`）＋ダブルクリックで展開するミクロ DAG（`LayerNorm`, `RMSNorm`, `MultiHeadSelfAttention`, `CircularConv2d`, `SpectralConv2d`, `MLP`, `Add`, `LayerScaleAdd`, `Concat`）
-   - 全テンソルを **Channel-Last 規約** に統一し、リアルタイム形状推論・奇数緯度 (`240×121`) 自動パディング＆復元・ViT 推奨 `patch_size` ワンクリック適用・**PyTorch 実測 Dry-Run**・`Pre-LN ⇄ Post-LN` 切替・Pure PyTorch `.py` コード書き出しに対応
+   - 4 つの組み込みテンプレート（**UNet型 / ViT型 / GNN型 / AFNO型**）とマクロ構造（`WeatherInput → Encoder → Processor(×N) → Decoder → ForecastHead`）＋ダブルクリックで展開するミクロ DAG（`LayerNorm`, `RMSNorm`, `MultiHeadSelfAttention`, `CircularConv2d`, `SpectralConv2d`, `GridToMesh`, `MeshGraphConv`, `MeshToGrid`, `MLP`, `Add`, `LayerScaleAdd`, `Concat`）
+   - 全テンソルを **Channel-Last 規約（`Grid` / `Tokens` / `Mesh` の 3 型）** に統一し、Pure PyTorch の正二十面体マルチメッシュ GNN（PyG 不要）・リアルタイム形状推論・奇数緯度 (`240×121`) 自動パディング＆復元・ViT 推奨 `patch_size` ワンクリック適用・**PyTorch 実測 Dry-Run**・`Pre-LN ⇄ Post-LN` 切替・Pure PyTorch `.py` コード書き出しに対応
 3. **Train & Forecast（動的 PyTorch コンパイル＋実学習）**
    - 編集した JSON IR をそのまま `nn.Module` へ動的コンパイル（`graph/compiler.py`）し、CUDA / MPS / CPU 上で実学習（AdamW + Cosine LR + 配合 Loss デザイナ／カスタム PyTorch Loss + 編集可能な Rollout カリキュラム）
    - 学習完了時にモデル重み (`model.pt`) とテスト期間のフル検証結果 (`verification.json`) を `--work-dir/runs/<run_id>/` に自動保存

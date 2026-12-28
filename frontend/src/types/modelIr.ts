@@ -1,4 +1,4 @@
-export type SpatialDomain = 'Grid' | 'Tokens' | 'Spectral';
+export type SpatialDomain = 'Grid' | 'Tokens' | 'Mesh' | 'Spectral';
 export type DiagnosticSeverity = 'ok' | 'info' | 'warn' | 'error';
 export type GradHealth = 'ok' | 'warn' | 'error';
 

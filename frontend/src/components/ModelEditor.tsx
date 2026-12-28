@@ -197,12 +197,14 @@ function buildRfNodeData(
 
 function edgeDomainColor(domain?: string): string {
   if (domain === 'Tokens') return DOMAIN_EDGE_COLOR.Tokens;
+  if (domain === 'Mesh') return DOMAIN_EDGE_COLOR.Mesh;
   if (domain === 'Spectral') return DOMAIN_EDGE_COLOR.Spectral;
   return DOMAIN_EDGE_COLOR.Grid;
 }
 
 function edgeDashArray(domain?: string): string | undefined {
   if (domain === 'Tokens') return '6 3';
+  if (domain === 'Mesh') return '2 3';
   if (domain === 'Spectral') return '3 3';
   return undefined;
 }
@@ -1379,17 +1381,19 @@ function ModelEditorInner({
           </div>
         ) : (
           (() => {
-            // Infer the active subgraph's input spatial domain (Grid or Tokens) for gentle palette guidance
-            let activeSubgraphDomain: 'Grid' | 'Tokens' | null = null;
+            // Infer the active subgraph's input spatial domain (Grid, Tokens, or Mesh) for gentle palette guidance
+            let activeSubgraphDomain: 'Grid' | 'Tokens' | 'Mesh' | null = null;
             if (activeSubgraph) {
               const sgShapes = validation.subgraph_node_shapes[activeSubgraph] ?? {};
               const inpNode = ir.subgraphs[activeSubgraph]?.nodes.find((n) => n.op === 'Input');
               const inpDom = inpNode ? sgShapes[inpNode.id]?.out?.domain : undefined;
-              if (inpDom === 'Grid' || inpDom === 'Tokens') {
+              if (inpDom === 'Grid' || inpDom === 'Tokens' || inpDom === 'Mesh') {
                 activeSubgraphDomain = inpDom;
               } else {
                 const declared = ir.subgraphs[activeSubgraph]?.domain;
-                if (declared === 'Grid' || declared === 'Tokens') activeSubgraphDomain = declared;
+                if (declared === 'Grid' || declared === 'Tokens' || declared === 'Mesh') {
+                  activeSubgraphDomain = declared;
+                }
               }
             }
             return (
@@ -1470,7 +1474,7 @@ function ModelEditorInner({
                   return (
                     <div key={cat} className="palette-group">
                       <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                        {cat === '空間変換' ? '空間変換（Grid ⇄ Tokens / 解像度）' : cat}
+                        {cat === '空間変換' ? '空間変換（Grid ⇄ Tokens / Mesh / 解像度）' : cat}
                       </span>
                       {ops.map((m) => {
                         const { inDomain, outDomain } = getOpDomains(m.op);
@@ -1484,7 +1488,11 @@ function ModelEditorInner({
                           ? `\n※ 現在のサブグラフ入力は ${activeSubgraphDomain} です。${
                               inDomain === 'Tokens'
                                 ? '手前に PatchEmbed または Grid→Tokens'
-                                : '手前に Unpatchify または Tokens→Grid'
+                                : inDomain === 'Mesh'
+                                  ? '手前に Grid→Mesh (GridToMesh)'
+                                  : activeSubgraphDomain === 'Mesh'
+                                    ? '手前に Mesh→Grid (MeshToGrid)'
+                                    : '手前に Unpatchify または Tokens→Grid'
                             } を挟むと接続できます。`
                           : '';
                         return (
@@ -1679,7 +1687,7 @@ function ModelEditorInner({
           {showDomainGuide && (
             <div className="domain-guide-popover" role="dialog" aria-label="テンソル型のしくみ">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <strong style={{ fontSize: 12 }}>テンソル型のしくみ（2 種類 ＋ Channel-Last 統一）</strong>
+                <strong style={{ fontSize: 12 }}>テンソル型のしくみ（3 種類 ＋ Channel-Last 統一）</strong>
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost"
@@ -1692,8 +1700,9 @@ function ModelEditorInner({
               </div>
               <p style={{ margin: 0, fontSize: 11, color: 'var(--ink-secondary)', lineHeight: 1.5 }}>
                 複雑な軸入れ替え (permute) を不要にするため、モデル内のテンソルは{' '}
-                <strong>2D 格子 (Grid)</strong> と <strong>1D トークン列 (Tokens)</strong> の 2 型のみ（末尾は常にチャネル{' '}
-                <code className="mono">D</code>）に統一しています。モデルの入口 (<code>WeatherInput</code>) と出口 (
+                <strong>2D 格子 (Grid)</strong>・<strong>1D トークン列 (Tokens)</strong>・
+                <strong>球面正二十面体メッシュ (Mesh)</strong> の 3 型（末尾は常にチャネル{' '}
+                <code className="mono">D</code>）に統一しています。入口 (<code>WeatherInput</code>) と出口 (
                 <code>ForecastHead</code>) は常に <strong>Grid</strong> です。
               </p>
               <div className="domain-guide-grid">
@@ -1704,7 +1713,7 @@ function ModelEditorInner({
                   </div>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--dom-grid)' }}>[B, Lat, Lon, D]</div>
                   <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.4 }}>
-                    緯度経度の 2D 格子。<code>CircularConv2d</code> / <code>SpectralConv2d</code> /{' '}
+                    緯度経度 2D 格子。<code>CircularConv2d</code> / <code>SpectralConv2d</code> /{' '}
                     <code>GridDownsample</code> / <code>GridUpsample</code> が動作します。
                   </div>
                 </div>
@@ -1715,28 +1724,38 @@ function ModelEditorInner({
                   </div>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--dom-tokens)' }}>[B, N, D]</div>
                   <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.4 }}>
-                    1D のトークン列。<code>MultiHeadSelfAttention</code>（ViT / Transformer 系）が動作します。
+                    1D パッチ列。<code>MultiHeadSelfAttention</code>（ViT / Transformer 系）が動作します。
+                  </div>
+                </div>
+                <div className="domain-guide-card is-mesh">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, color: 'var(--dom-mesh)' }}>
+                    <span className="domain-glyph domain-glyph-Mesh" />
+                    <span>Mesh（青緑・点線・六角）</span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--dom-mesh)' }}>[B, V, D]</div>
+                  <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.4 }}>
+                    正二十面体マルチメッシュ。<code>MeshGraphConv</code>（GraphCast 系 GNN）が動作します。
                   </div>
                 </div>
               </div>
               <div className="domain-guide-card" style={{ gap: 5 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, fontSize: 11 }}>
                   <span className="domain-glyph domain-glyph-Any" />
-                  <span>共通 (Any・ひし形) と 4 つの橋渡しノード</span>
+                  <span>共通 (Any・ひし形) と 橋渡しノード</span>
                 </div>
                 <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
                   <div>
                     ・<strong>共通層 (◆)</strong>: <code>Linear</code> / <code>MLP</code> / <code>LayerNorm</code> /{' '}
                     <code>RMSNorm</code> / <code>GroupNorm</code> / <code>Activation</code> / <code>Dropout</code> /{' '}
-                    <code>Add</code> / <code>Concat</code> は Grid・Tokens どちらでもそのまま使えます。
+                    <code>Add</code> / <code>Concat</code> は Grid・Tokens・Mesh すべてでそのまま使えます。
                   </div>
                   <div style={{ marginTop: 3 }}>
-                    ・<strong>Grid → Tokens (■→●)</strong>: <code>PatchEmbed</code>（パッチ分割あり） /{' '}
-                    <code>Grid→Tokens</code>（純粋 Reshape）
+                    ・<strong>Grid ⇄ Tokens (■⇄●)</strong>: <code>PatchEmbed</code> / <code>Unpatchify</code>（パッチ）、
+                    <code>Grid→Tokens</code> / <code>Tokens→Grid</code>（Reshape）
                   </div>
                   <div>
-                    ・<strong>Tokens → Grid (●→■)</strong>: <code>Unpatchify</code>（パッチ復元） /{' '}
-                    <code>Tokens→Grid</code>（純粋 Reshape）
+                    ・<strong>Grid ⇄ Mesh (■⇄⬢)</strong>: <code>Grid→Mesh</code>（球面正二十面体へ射影） /{' '}
+                    <code>Mesh→Grid</code>（緯度経度格子へ復元）
                   </div>
                 </div>
               </div>
@@ -1761,7 +1780,13 @@ function ModelEditorInner({
                     <strong style={{ color: 'var(--dom-tokens)' }}>Tokens</strong>
                     <span className="mono" style={{ fontSize: 9.5, color: 'var(--ink-muted)' }}>[B,N,D]</span>
                   </span>
-                  <span className="domain-legend-item" title="Grid / Tokens どちらでもそのまま動作">
+                  <span className="domain-legend-item" title="球面正二十面体メッシュ [B, V, D]">
+                    <span className="domain-glyph domain-glyph-Mesh" />
+                    <span className="domain-legend-line domain-legend-line-Mesh" />
+                    <strong style={{ color: 'var(--dom-mesh)' }}>Mesh</strong>
+                    <span className="mono" style={{ fontSize: 9.5, color: 'var(--ink-muted)' }}>[B,V,D]</span>
+                  </span>
+                  <span className="domain-legend-item" title="Grid / Tokens / Mesh すべてでそのまま動作">
                     <span className="domain-glyph domain-glyph-Any" />
                     <span>共通</span>
                   </span>
@@ -2196,9 +2221,10 @@ function ModelEditorInner({
                   onChange={(e) => setWizSkeleton(e.target.value as ModelSkeletonKind)}
                 >
                   <option value="minimal_grid">最小 Grid EPD（シンプルな残差ブロックから自作）</option>
-                  <option value="grid_cnn">Grid CNN / Spherical U-Net 骨格</option>
-                  <option value="token_vit">Token ViT（PatchEmbed + Self-Attention）骨格</option>
-                  <option value="spectral_afno">Spectral AFNO（2D FFT 周波数ミキシング）骨格</option>
+                  <option value="grid_cnn">UNet型（球面 CircularConv2d + U-Net 骨格）</option>
+                  <option value="token_vit">ViT型（PatchEmbed + Self-Attention 骨格）</option>
+                  <option value="mesh_gnn">GNN型（球面正二十面体マルチメッシュ GNN 骨格）</option>
+                  <option value="spectral_afno">AFNO型（2D FFT スペクトル混合 骨格）</option>
                   <option value="clone_current">現在編集中のモデルをそのまま複製</option>
                 </select>
               </div>

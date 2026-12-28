@@ -1,6 +1,6 @@
 {
   "schema_version": "0.1",
-  "name": "tiny-unet-spherical",
+  "name": "UNet型",
   "description": "球面極越えパディング CircularConv2d + U-Net スキップ接続。高速・安定で入門に最適。",
   "macro_graph": {
     "nodes": [

@@ -33,13 +33,16 @@
   --info: #175cd3;
   --info-soft: #eff8ff;
 
-  /* Spatial Domain Tokens (CUD / Okabe-Ito colorblind-safe: Blue vs Orange) */
+  /* Spatial Domain Tokens (CUD / Okabe-Ito colorblind-safe: Blue vs Orange vs Bluish-Green) */
   --dom-grid: #0b66a3;
   --dom-grid-bg: #e6f2fa;
   --dom-grid-border: #b3d4ec;
   --dom-tokens: #b45d00;
   --dom-tokens-bg: #fff3e0;
   --dom-tokens-border: #f0c999;
+  --dom-mesh: #007a5a;
+  --dom-mesh-bg: #e5f6f0;
+  --dom-mesh-border: #9ad7c2;
   --dom-spectral: #8e3572;
   --dom-spectral-bg: #f8eaf4;
   --dom-any: #52657a;
@@ -483,6 +486,12 @@ pre,
   border-color: var(--dom-tokens-border);
 }
 
+.domain-Mesh {
+  color: var(--dom-mesh);
+  background: var(--dom-mesh-bg);
+  border-color: var(--dom-mesh-border);
+}
+
 .domain-Spectral {
   color: var(--dom-spectral);
   background: var(--dom-spectral-bg);
@@ -525,6 +534,13 @@ pre,
   height: 7px;
   border-radius: 50%;
   background: var(--dom-tokens);
+}
+
+.domain-glyph-Mesh {
+  width: 8px;
+  height: 8px;
+  background: var(--dom-mesh);
+  clip-path: polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%);
 }
 
 .domain-glyph-Any {
@@ -1019,6 +1035,11 @@ pre,
   border-top-color: var(--dom-tokens);
 }
 
+.domain-legend-line-Mesh {
+  border-top-style: dotted;
+  border-top-color: var(--dom-mesh);
+}
+
 .domain-guide-btn {
   display: inline-flex;
   align-items: center;
@@ -1046,7 +1067,7 @@ pre,
   bottom: 48px;
   left: 12px;
   z-index: 12;
-  width: min(460px, calc(100% - 24px));
+  width: min(580px, calc(100% - 24px));
   background: #ffffff;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
@@ -1061,7 +1082,7 @@ pre,
 
 .domain-guide-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -1083,6 +1104,11 @@ pre,
 .domain-guide-card.is-tokens {
   border-color: var(--dom-tokens-border);
   background: var(--dom-tokens-bg);
+}
+
+.domain-guide-card.is-mesh {
+  border-color: var(--dom-mesh-border);
+  background: var(--dom-mesh-bg);
 }
 
 .editor-sidebar-right {
@@ -1308,6 +1334,15 @@ pre,
   border-radius: 50% !important;
   background: var(--dom-tokens) !important;
   box-shadow: 0 0 0 1px var(--dom-tokens);
+}
+
+.react-flow__handle.handle-Mesh {
+  width: 11px !important;
+  height: 11px !important;
+  border-radius: 0 !important;
+  border: 0 !important;
+  background: var(--dom-mesh) !important;
+  clip-path: polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%);
 }
 
 .react-flow__handle.handle-Any {

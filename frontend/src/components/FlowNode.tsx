@@ -28,8 +28,9 @@ function fmtShort(n?: number): string {
 function domainPortHint(dom: DomainKind): string {
   if (dom === 'Grid') return 'Grid [B, Lat, Lon, D] (2D 格子)';
   if (dom === 'Tokens') return 'Tokens [B, N, D] (1D トークン列)';
+  if (dom === 'Mesh') return 'Mesh [B, V, D] (球面正二十面体メッシュ)';
   if (dom === 'Spectral') return 'Spectral [B, Lat, Lon, D]';
-  return 'Any (Grid / Tokens 両対応)';
+  return 'Any (Grid / Tokens / Mesh 共通)';
 }
 
 export const FlowNode = memo(function FlowNode({ data, selected }: NodeProps) {

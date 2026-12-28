@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-SpatialDomain = Literal["Grid", "Tokens", "Spectral"]
+SpatialDomain = Literal["Grid", "Tokens", "Mesh", "Spectral"]
 DiagnosticSeverity = Literal["ok", "info", "warn", "error"]
 GradHealth = Literal["ok", "warn", "error"]
 ResolutionKey = Literal["64x32", "128x64", "240x121"]
@@ -243,12 +243,29 @@ class ValidationResult(BaseModel):
     subgraph_params: dict[str, int] = Field(default_factory=dict)
 
 
+def _ico_nodes(level: int) -> int:
+    lvl = max(1, min(3, int(level)))
+    return 10 * (4**lvl) + 2
+
+
+def _ico_edges(level: int, multimesh: bool = True) -> int:
+    lvl = max(1, min(3, int(level)))
+    return 20 * (4 ** (lvl + 1) - 1) if multimesh else 60 * (4**lvl)
+
+
+def _infer_ico_level(num_nodes: int) -> int | None:
+    for lvl in (1, 2, 3):
+        if _ico_nodes(lvl) == num_nodes:
+            return lvl
+    return None
+
+
 def _format_shape(domain: SpatialDomain, dims: list[int]) -> TensorShapeInfo:
     if domain == "Grid":
         # [B, H, W, D]
         label = f"[B, {dims[1]}, {dims[2]}, {dims[3]}]"
-    elif domain == "Tokens":
-        # [B, N, D]
+    elif domain in ("Tokens", "Mesh"):
+        # [B, N, D] or [B, V, D]
         label = f"[B, {dims[1]}, {dims[2]}]"
     else:
         # Spectral [B, K_lat, K_lon, D]
@@ -261,7 +278,7 @@ def _channel_dim(info: TensorShapeInfo) -> int:
 
 
 def _spatial_size(info: TensorShapeInfo) -> int:
-    if info.domain == "Tokens":
+    if info.domain in ("Tokens", "Mesh"):
         return info.dims[1]
     return info.dims[1] * info.dims[2]
 
@@ -316,7 +333,7 @@ def _detect_ln_style_in_subgraph(graph: GraphSpec) -> Literal["pre", "post", "mi
         outgoing[e.source].append(e.target)
 
     norm_ops = {"LayerNorm", "RMSNorm", "GroupNorm"}
-    mixer_ops = {"MultiHeadSelfAttention", "CircularConv2d", "SpectralConv2d", "MLP"}
+    mixer_ops = {"MultiHeadSelfAttention", "CircularConv2d", "SpectralConv2d", "MeshGraphConv", "MLP"}
     add_ops = {"Add", "LayerScaleAdd"}
 
     pre_hits = 0
@@ -386,8 +403,9 @@ def _infer_single_op(
             errs.append(f"[{scope}:{node.id}] ForecastHead の delta 入力が未接続です。")
             return {}, 0, 0, errs
         if delta.domain != "Grid":
+            bridge = "Mesh→Grid (MeshToGrid)" if delta.domain == "Mesh" else "Unpatchify または Tokens→Grid"
             errs.append(
-                f"[{scope}:{node.id}] ForecastHead は Grid 入力が必要です（現在: {delta.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+                f"[{scope}:{node.id}] ForecastHead は Grid 入力が必要です（現在: {delta.domain}）。手前に {bridge} を挟んでください。"
             )
             return {}, 0, 0, errs
         mode = str(p.get("mode", "residual_diff_norm"))
@@ -424,7 +442,7 @@ def _infer_single_op(
             return {"out": avail}, 0, 0, errs
         if a.domain != b.domain:
             errs.append(
-                f"[{scope}:{node.id}] {op} の入力ドメインが不一致です ({a.domain} vs {b.domain})。PatchEmbed / Grid→Tokens または Unpatchify / Tokens→Grid で型を揃えてください。"
+                f"[{scope}:{node.id}] {op} の入力ドメインが不一致です ({a.domain} vs {b.domain})。空間変換ノード（PatchEmbed / Grid→Tokens / Grid→Mesh 等）で型を揃えてください。"
             )
             return {}, 0, 0, errs
         aligned_spatial = a.dims[:-1]
@@ -658,6 +676,57 @@ def _infer_single_op(
         out_dims = [*inp.dims[:-1], out_dim]
         return {"out": _format_shape(inp.domain, out_dims)}, params, flops, errs
 
+    if op == "GridToMesh":
+        if inp.domain != "Grid":
+            errs.append(f"[{scope}:{node.id}] GridToMesh は Grid 入力が必要です（現在: {inp.domain}）。")
+            return {}, 0, 0, errs
+        lvl = max(1, min(3, int(p.get("mesh_level", 2))))
+        embed_dim = int(p.get("embed_dim", 128))
+        k = max(1, min(6, int(p.get("k_neighbors", 3))))
+        h, w = inp.dims[1], inp.dims[2]
+        v = _ico_nodes(lvl)
+        e_g2m = h * w * min(k, v)
+        params = d_in * embed_dim + 2 * embed_dim * embed_dim + 12 * embed_dim
+        flops = 2 * (h * w * d_in * embed_dim + e_g2m * embed_dim * embed_dim + v * embed_dim * embed_dim)
+        return {"out": _format_shape("Mesh", [1, v, embed_dim])}, params, flops, errs
+
+    if op == "MeshGraphConv":
+        if inp.domain != "Mesh":
+            errs.append(
+                f"[{scope}:{node.id}] MeshGraphConv は Mesh 入力が必要です（現在: {inp.domain}）。手前に Grid→Mesh (GridToMesh) を挟んでください。"
+            )
+            return {}, 0, 0, errs
+        v = inp.dims[1]
+        lvl = _infer_ico_level(v)
+        if lvl is None:
+            errs.append(
+                f"[{scope}:{node.id}] Mesh 頂点数 {v} が正二十面体メッシュ（42 / 162 / 642）と一致しません。"
+            )
+            return {}, 0, 0, errs
+        multimesh = bool(p.get("multimesh", True))
+        e = _ico_edges(lvl, multimesh)
+        params = 6 * d_in * d_in + 9 * d_in
+        flops = 2 * (2 * v * d_in * d_in + e * d_in * d_in + 3 * v * d_in * d_in)
+        return {"out": inp}, params, flops, errs
+
+    if op == "MeshToGrid":
+        if inp.domain != "Mesh":
+            errs.append(f"[{scope}:{node.id}] MeshToGrid は Mesh 入力が必要です（現在: {inp.domain}）。")
+            return {}, 0, 0, errs
+        v = inp.dims[1]
+        lvl = _infer_ico_level(v)
+        if lvl is None:
+            errs.append(
+                f"[{scope}:{node.id}] Mesh 頂点数 {v} が正二十面体メッシュ（42 / 162 / 642）と一致しません。"
+            )
+            return {}, 0, 0, errs
+        out_dim = int(p.get("out_dim", d_in // 2 if d_in >= 64 else d_in))
+        k = max(1, min(6, int(p.get("k_neighbors", 3))))
+        g = lat_size * lon_size
+        params = d_in * out_dim + out_dim * out_dim + 7 * out_dim
+        flops = 2 * (v * d_in * out_dim + g * out_dim * out_dim + g * min(k, v) * out_dim)
+        return {"out": _format_shape("Grid", [1, lat_size, lon_size, out_dim])}, params, flops, errs
+
     if op == "Linear":
         out_dim = int(p.get("out_dim", d_in))
         params = d_in * out_dim + out_dim
@@ -691,6 +760,28 @@ def _estimate_op_act_bytes(
         # QKV + proj saved tensors (fp16) + [heads, N, N] attention scores/softmax/backward buffers
         # (especially on Turing/T4 where FlashAttention-2 is unavailable and math SDPA materializes N×N).
         return 12 * n_tok * d + 6 * heads * n_tok * n_tok
+
+    if op == "GridToMesh" and inp is not None and out is not None:
+        h, w = inp.dims[1], inp.dims[2]
+        d = out.dims[-1]
+        k = max(1, min(6, int(p.get("k_neighbors", 3))))
+        e_g2m = h * w * k
+        return 2 * (in_elems + out_elems + 2 * e_g2m * d)
+
+    if op == "MeshGraphConv" and inp is not None and inp.domain == "Mesh":
+        v = inp.dims[1]
+        d = inp.dims[-1]
+        lvl = _infer_ico_level(v) or 2
+        multimesh = bool(p.get("multimesh", True))
+        e = _ico_edges(lvl, multimesh)
+        # u, w, edge messages (pre/post SiLU), agg, node MLP hidden
+        return 2 * (5 * v * d + 2 * e * d)
+
+    if op == "MeshToGrid" and inp is not None and out is not None:
+        g = out.dims[1] * out.dims[2]
+        d = out.dims[-1]
+        k = max(1, min(6, int(p.get("k_neighbors", 3))))
+        return 2 * (in_elems + out_elems + g * k * d)
 
     if op == "MLP" and inp is not None:
         d = inp.dims[-1]
@@ -904,7 +995,7 @@ def validate_and_infer(
                             d.grad_norm = round(1.85 + 0.35 * repeat, 2)
                             d.grad_health = "warn"
                             d.note = "Post-LN では深層化時に初期勾配が不安定になりやすい傾向があります。"
-                        elif d.op in ("MultiHeadSelfAttention", "CircularConv2d"):
+                        elif d.op in ("MultiHeadSelfAttention", "CircularConv2d", "MeshGraphConv"):
                             d.grad_norm = round(2.4 + 0.25 * repeat, 2)
                             d.grad_health = "warn"
                         else:
@@ -1136,6 +1227,22 @@ def validate_and_infer(
                     )
                 )
                 vit_warn_emitted = True
+        elif n.op == "GridToMesh":
+            lvl = max(1, min(3, int(n.params.get("mesh_level", 2))))
+            if lat_size >= 120 and lvl < 3:
+                warnings.append(
+                    DiagnosticHint(
+                        severity="info",
+                        code="GNN_MESH_LEVEL_RECOMMEND",
+                        title=f"高解像度では正二十面体 Level 3 (642頂点) もおすすめ",
+                        message=(
+                            f"{lon_size}×{lat_size} 格子に対して現在 mesh_level={lvl}（{_ico_nodes(lvl)} 頂点）です。"
+                            f"このまま高速に学習できますが、細かい総観スケールを表現したい場合は Level 3（642 頂点）へ上げることも検討してください。"
+                        ),
+                        scope=sc,
+                        node_id=n.id,
+                    )
+                )
         elif n.op == "GridDownsample":
             scale = max(2, int(n.params.get("scale", 2)))
             if (lat_size % scale != 0) or (lon_size % scale != 0):

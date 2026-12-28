@@ -1,0 +1,394 @@
+{
+  "schema_version": "0.1",
+  "name": "GNN型",
+  "description": "GraphCast 系 球面正二十面体マルチメッシュ GNN。極の歪みや経度の継ぎ目がない等方球面グラフ構造。",
+  "macro_graph": {
+    "nodes": [
+      {
+        "id": "in",
+        "op": "WeatherInput",
+        "label": "WeatherInput (64×32)",
+        "params": {
+          "history_steps": 2,
+          "static": true,
+          "forcing": true
+        },
+        "ui": {
+          "x": 40,
+          "y": 175
+        }
+      },
+      {
+        "id": "enc",
+        "op": "Subgraph",
+        "label": "Encoder: Grid→Mesh",
+        "params": {
+          "ref": "mesh_encoder"
+        },
+        "ui": {
+          "x": 385,
+          "y": 55
+        }
+      },
+      {
+        "id": "proc",
+        "op": "RepeatBlock",
+        "label": "Processor: GNN Block",
+        "params": {
+          "ref": "gnn_block",
+          "repeat": 4,
+          "share_weights": false
+        },
+        "ui": {
+          "x": 730,
+          "y": 55
+        }
+      },
+      {
+        "id": "dec",
+        "op": "Subgraph",
+        "label": "Decoder: Mesh→Grid",
+        "params": {
+          "ref": "mesh_decoder"
+        },
+        "ui": {
+          "x": 1075,
+          "y": 55
+        }
+      },
+      {
+        "id": "head",
+        "op": "ForecastHead",
+        "label": "ForecastHead",
+        "params": {
+          "mode": "residual_diff_norm"
+        },
+        "ui": {
+          "x": 1420,
+          "y": 175
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "g1",
+        "source": "in",
+        "source_handle": "x",
+        "target": "enc",
+        "target_handle": "in"
+      },
+      {
+        "id": "g2",
+        "source": "enc",
+        "source_handle": "out",
+        "target": "proc",
+        "target_handle": "in"
+      },
+      {
+        "id": "g3",
+        "source": "proc",
+        "source_handle": "out",
+        "target": "dec",
+        "target_handle": "in"
+      },
+      {
+        "id": "g4",
+        "source": "dec",
+        "source_handle": "out",
+        "target": "head",
+        "target_handle": "delta"
+      },
+      {
+        "id": "g_skip",
+        "source": "in",
+        "source_handle": "prog_last",
+        "target": "head",
+        "target_handle": "base"
+      }
+    ]
+  },
+  "subgraphs": {
+    "mesh_encoder": {
+      "domain": "Grid",
+      "nodes": [
+        {
+          "id": "min",
+          "op": "Input",
+          "label": "Input (Grid)",
+          "params": {
+            "port": "in"
+          },
+          "ui": {
+            "x": 40,
+            "y": 140
+          }
+        },
+        {
+          "id": "g2m",
+          "op": "GridToMesh",
+          "label": "Grid→Mesh (Ico L2)",
+          "params": {
+            "mesh_level": 2,
+            "embed_dim": 128,
+            "k_neighbors": 3
+          },
+          "ui": {
+            "x": 380,
+            "y": 140
+          }
+        },
+        {
+          "id": "mout",
+          "op": "Output",
+          "label": "Output (Mesh)",
+          "params": {
+            "port": "out"
+          },
+          "ui": {
+            "x": 720,
+            "y": 140
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "me1",
+          "source": "min",
+          "source_handle": "out",
+          "target": "g2m",
+          "target_handle": "in"
+        },
+        {
+          "id": "me2",
+          "source": "g2m",
+          "source_handle": "out",
+          "target": "mout",
+          "target_handle": "in"
+        }
+      ]
+    },
+    "gnn_block": {
+      "domain": "Mesh",
+      "nodes": [
+        {
+          "id": "in",
+          "op": "Input",
+          "label": "Input (Mesh)",
+          "params": {
+            "port": "in"
+          },
+          "ui": {
+            "x": 30,
+            "y": 250
+          }
+        },
+        {
+          "id": "ln1",
+          "op": "LayerNorm",
+          "label": "LayerNorm 1",
+          "params": {
+            "eps": 1e-05
+          },
+          "ui": {
+            "x": 320,
+            "y": 70
+          }
+        },
+        {
+          "id": "mpnn",
+          "op": "MeshGraphConv",
+          "label": "MeshGraphConv",
+          "params": {
+            "multimesh": true,
+            "aggr": "mean"
+          },
+          "ui": {
+            "x": 660,
+            "y": 70
+          }
+        },
+        {
+          "id": "add1",
+          "op": "Add",
+          "label": "Residual Add 1",
+          "params": {},
+          "ui": {
+            "x": 1000,
+            "y": 250
+          }
+        },
+        {
+          "id": "ln2",
+          "op": "LayerNorm",
+          "label": "LayerNorm 2",
+          "params": {
+            "eps": 1e-05
+          },
+          "ui": {
+            "x": 1320,
+            "y": 70
+          }
+        },
+        {
+          "id": "mlp",
+          "op": "MLP",
+          "label": "MLP (SiLU)",
+          "params": {
+            "ratio": 2,
+            "act": "silu",
+            "out_dim": 128
+          },
+          "ui": {
+            "x": 1660,
+            "y": 70
+          }
+        },
+        {
+          "id": "add2",
+          "op": "Add",
+          "label": "Residual Add 2",
+          "params": {},
+          "ui": {
+            "x": 2000,
+            "y": 250
+          }
+        },
+        {
+          "id": "out",
+          "op": "Output",
+          "label": "Output (Mesh)",
+          "params": {
+            "port": "out"
+          },
+          "ui": {
+            "x": 2340,
+            "y": 250
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "gn1",
+          "source": "in",
+          "source_handle": "out",
+          "target": "ln1",
+          "target_handle": "in"
+        },
+        {
+          "id": "gn2",
+          "source": "ln1",
+          "source_handle": "out",
+          "target": "mpnn",
+          "target_handle": "in"
+        },
+        {
+          "id": "gn3",
+          "source": "in",
+          "source_handle": "out",
+          "target": "add1",
+          "target_handle": "a"
+        },
+        {
+          "id": "gn4",
+          "source": "mpnn",
+          "source_handle": "out",
+          "target": "add1",
+          "target_handle": "b"
+        },
+        {
+          "id": "gn5",
+          "source": "add1",
+          "source_handle": "out",
+          "target": "ln2",
+          "target_handle": "in"
+        },
+        {
+          "id": "gn6",
+          "source": "ln2",
+          "source_handle": "out",
+          "target": "mlp",
+          "target_handle": "in"
+        },
+        {
+          "id": "gn7",
+          "source": "add1",
+          "source_handle": "out",
+          "target": "add2",
+          "target_handle": "a"
+        },
+        {
+          "id": "gn8",
+          "source": "mlp",
+          "source_handle": "out",
+          "target": "add2",
+          "target_handle": "b"
+        },
+        {
+          "id": "gn9",
+          "source": "add2",
+          "source_handle": "out",
+          "target": "out",
+          "target_handle": "in"
+        }
+      ]
+    },
+    "mesh_decoder": {
+      "domain": "Mesh",
+      "nodes": [
+        {
+          "id": "din",
+          "op": "Input",
+          "label": "Input (Mesh)",
+          "params": {
+            "port": "in"
+          },
+          "ui": {
+            "x": 40,
+            "y": 140
+          }
+        },
+        {
+          "id": "m2g",
+          "op": "MeshToGrid",
+          "label": "Mesh→Grid",
+          "params": {
+            "out_dim": 64,
+            "k_neighbors": 3
+          },
+          "ui": {
+            "x": 380,
+            "y": 140
+          }
+        },
+        {
+          "id": "dout",
+          "op": "Output",
+          "label": "Output (Grid)",
+          "params": {
+            "port": "out"
+          },
+          "ui": {
+            "x": 720,
+            "y": 140
+          }
+        }
+      ],
+      "edges": [
+        {
+          "id": "md1",
+          "source": "din",
+          "source_handle": "out",
+          "target": "m2g",
+          "target_handle": "in"
+        },
+        {
+          "id": "md2",
+          "source": "m2g",
+          "source_handle": "out",
+          "target": "dout",
+          "target_handle": "in"
+        }
+      ]
+    }
+  }
+}

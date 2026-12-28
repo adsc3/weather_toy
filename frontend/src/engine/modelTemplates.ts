@@ -1,7 +1,7 @@
 import type { ModelIR } from '../types/modelIr';
 import { BUILTIN_PRESETS, cloneIR } from './presets';
 
-export type ModelSkeletonKind = 'minimal_grid' | 'grid_cnn' | 'token_vit' | 'spectral_afno' | 'clone_current';
+export type ModelSkeletonKind = 'minimal_grid' | 'grid_cnn' | 'token_vit' | 'mesh_gnn' | 'spectral_afno' | 'clone_current';
 
 export interface NewModelOptions {
   name: string;
@@ -11,6 +11,36 @@ export interface NewModelOptions {
   repeat: number;
   headMode: 'residual' | 'direct';
   currentIR?: ModelIR;
+}
+
+function adaptPresetSkeleton(
+  preset: ModelIR,
+  cleanName: string,
+  desc: string,
+  dim: number,
+  repeat: number,
+  headMode: 'residual' | 'direct'
+): ModelIR {
+  const base = cloneIR(preset);
+  base.name = cleanName;
+  base.description = desc;
+  const resolvedHeadMode = headMode === 'residual' ? 'residual_diff_norm' : 'direct';
+  for (const n of base.macro_graph.nodes) {
+    if (n.op === 'RepeatBlock') n.params.repeat = repeat;
+    if (n.op === 'ForecastHead') n.params.mode = resolvedHeadMode;
+  }
+  if (resolvedHeadMode === 'direct') {
+    base.macro_graph.edges = base.macro_graph.edges.filter((e) => e.target_handle !== 'base');
+  }
+  for (const sg of Object.values(base.subgraphs)) {
+    for (const n of sg.nodes) {
+      if ('dim' in n.params) n.params.dim = dim;
+      if ('embed_dim' in n.params) n.params.embed_dim = dim;
+      if ('out_dim' in n.params) n.params.out_dim = dim;
+      if ('hidden_dim' in n.params) n.params.hidden_dim = dim;
+    }
+  }
+  return base;
 }
 
 export function buildModelFromWizard(opts: NewModelOptions): ModelIR {
@@ -26,58 +56,24 @@ export function buildModelFromWizard(opts: NewModelOptions): ModelIR {
     return cloned;
   }
 
-  if (opts.skeleton === 'token_vit') {
-    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('vit')) ?? BUILTIN_PRESETS[1]);
-    base.name = cleanName;
-    base.description = desc;
-    for (const n of base.macro_graph.nodes) {
-      if (n.op === 'RepeatBlock') n.params.repeat = repeat;
-      if (n.op === 'ForecastHead') n.params.mode = opts.headMode;
-    }
-    for (const sg of Object.values(base.subgraphs)) {
-      for (const n of sg.nodes) {
-        if ('dim' in n.params) n.params.dim = dim;
-        if ('out_dim' in n.params) n.params.out_dim = dim;
-        if ('hidden_dim' in n.params) n.params.hidden_dim = dim * 2;
-      }
-    }
-    return base;
+  if (opts.skeleton === 'grid_cnn') {
+    const preset = BUILTIN_PRESETS.find((p) => p.name.toLowerCase().includes('unet')) ?? BUILTIN_PRESETS[0];
+    return adaptPresetSkeleton(preset, cleanName, desc, dim, repeat, opts.headMode);
   }
 
-  if (opts.skeleton === 'grid_cnn') {
-    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('unet')) ?? BUILTIN_PRESETS[0]);
-    base.name = cleanName;
-    base.description = desc;
-    for (const n of base.macro_graph.nodes) {
-      if (n.op === 'RepeatBlock') n.params.repeat = repeat;
-      if (n.op === 'ForecastHead') n.params.mode = opts.headMode;
-    }
-    for (const sg of Object.values(base.subgraphs)) {
-      for (const n of sg.nodes) {
-        if ('dim' in n.params) n.params.dim = dim;
-        if ('out_dim' in n.params) n.params.out_dim = dim;
-        if ('hidden_dim' in n.params) n.params.hidden_dim = dim * 2;
-      }
-    }
-    return base;
+  if (opts.skeleton === 'token_vit') {
+    const preset = BUILTIN_PRESETS.find((p) => p.name.toLowerCase().includes('vit')) ?? BUILTIN_PRESETS[1];
+    return adaptPresetSkeleton(preset, cleanName, desc, dim, repeat, opts.headMode);
+  }
+
+  if (opts.skeleton === 'mesh_gnn') {
+    const preset = BUILTIN_PRESETS.find((p) => p.name.toLowerCase().includes('gnn')) ?? BUILTIN_PRESETS[2];
+    return adaptPresetSkeleton(preset, cleanName, desc, dim, repeat, opts.headMode);
   }
 
   if (opts.skeleton === 'spectral_afno') {
-    const base = cloneIR(BUILTIN_PRESETS.find((p) => p.name.includes('afno')) ?? BUILTIN_PRESETS[2]);
-    base.name = cleanName;
-    base.description = desc;
-    for (const n of base.macro_graph.nodes) {
-      if (n.op === 'RepeatBlock') n.params.repeat = repeat;
-      if (n.op === 'ForecastHead') n.params.mode = opts.headMode;
-    }
-    for (const sg of Object.values(base.subgraphs)) {
-      for (const n of sg.nodes) {
-        if ('dim' in n.params) n.params.dim = dim;
-        if ('out_dim' in n.params) n.params.out_dim = dim;
-        if ('hidden_dim' in n.params) n.params.hidden_dim = dim * 2;
-      }
-    }
-    return base;
+    const preset = BUILTIN_PRESETS.find((p) => p.name.toLowerCase().includes('afno')) ?? BUILTIN_PRESETS[3];
+    return adaptPresetSkeleton(preset, cleanName, desc, dim, repeat, opts.headMode);
   }
 
   // Minimal Grid EPD skeleton (clean starting point for building a custom Processor from scratch)

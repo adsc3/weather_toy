@@ -225,7 +225,7 @@ def _empty_cache_inventory(resolution: str | None = None) -> dict[str, Any]:
 
 def load_presets() -> list[ModelIR]:
     presets: list[ModelIR] = []
-    order = ["tiny_unet.json", "tiny_vit.json", "tiny_afno.json"]
+    order = ["tiny_unet.json", "tiny_vit.json", "tiny_gnn.json", "tiny_afno.json"]
     files = [PRESETS_DIR / name for name in order if (PRESETS_DIR / name).exists()]
     for f in sorted(PRESETS_DIR.glob("*.json")):
         if f not in files:
