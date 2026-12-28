@@ -32,6 +32,14 @@ function adaptPresetSkeleton(
   if (resolvedHeadMode === 'direct') {
     base.macro_graph.edges = base.macro_graph.edges.filter((e) => e.target_handle !== 'base');
   }
+  const containerOrIoOps = new Set(['WeatherInput', 'ForecastHead', 'Subgraph', 'RepeatBlock']);
+  for (const n of base.macro_graph.nodes) {
+    if (containerOrIoOps.has(n.op)) continue;
+    if ('dim' in n.params) n.params.dim = dim;
+    if ('embed_dim' in n.params) n.params.embed_dim = dim;
+    if ('out_dim' in n.params) n.params.out_dim = dim;
+    if ('hidden_dim' in n.params) n.params.hidden_dim = dim;
+  }
   for (const sg of Object.values(base.subgraphs)) {
     for (const n of sg.nodes) {
       if ('dim' in n.params) n.params.dim = dim;

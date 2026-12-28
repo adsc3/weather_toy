@@ -3,6 +3,7 @@ import {
   Controls,
   MarkerType,
   MiniMap,
+  NodeChangeset,
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
@@ -44,7 +45,7 @@ import { codegenRemote, dryRunRemote } from '../api/client';
 import { buildFallbackPyTorchCode } from '../engine/codegen';
 import { applyRecommendedPatchSize, autoLayoutGraph, togglePrePostLN } from '../engine/graphValidator';
 import { buildModelFromWizard, type ModelSkeletonKind } from '../engine/modelTemplates';
-import { DOMAIN_EDGE_COLOR, getOpDomains, NODE_CATALOG, PALETTE_CATEGORIES } from '../engine/nodeCatalog';
+import { DOMAIN_EDGE_COLOR, getOpDomains, NODE_CATALOG, opAcceptsDomain, PALETTE_CATEGORIES } from '../engine/nodeCatalog';
 import { cloneIR } from '../engine/presets';
 import {
   getResolutionSpec,
@@ -148,6 +149,8 @@ function sameNodeData(a: AtmosFlowNodeData, b: AtmosFlowNodeData): boolean {
   }
   return true;
 }
+
+const PROTECTED_IO_OPS = new Set(['WeatherInput', 'ForecastHead', 'Input', 'Output']);
 
 function buildRfNodeData(
   n: NodeSpec,
@@ -451,6 +454,7 @@ function ModelEditorInner({
       type: 'atmosNode',
       position: { x: n.ui.x, y: n.ui.y },
       selected: false,
+      deletable: !PROTECTED_IO_OPS.has(n.op),
       data: buildRfNodeData(n, scope, nodeShapes, currentGraph.edges, edgeShapes, validation, handleDrillDown),
     }));
   });
@@ -478,6 +482,7 @@ function ModelEditorInner({
         type: 'atmosNode',
         position: { x: n.ui.x, y: n.ui.y },
         selected: false,
+        deletable: !PROTECTED_IO_OPS.has(n.op),
         data: buildRfNodeData(n, scope, nodeShapes, currentGraph.edges, edgeShapes, validation, handleDrillDown),
       }))
     );
@@ -515,6 +520,7 @@ function ModelEditorInner({
             type: 'atmosNode',
             position: { x: n.ui.x, y: n.ui.y },
             selected: n.id === selectedNodeId,
+            deletable: !PROTECTED_IO_OPS.has(n.op),
             data: nextData,
           };
         }
@@ -578,11 +584,18 @@ function ModelEditorInner({
 
   const onNodesChange: OnNodesChange<Node<AtmosFlowNodeData>> = useCallback(
     (changes) => {
+      const protectedIds = new Set(
+        currentGraph.nodes.filter((n) => PROTECTED_IO_OPS.has(n.op)).map((n) => n.id)
+      );
       const list = changes.toArray();
+      const filteredList = list.filter((ch) => !(ch.type === 'remove' && protectedIds.has(ch.id)));
+      const blockedProtected = filteredList.length !== list.length;
+      const effectiveChanges = blockedProtected ? new NodeChangeset(filteredList) : changes;
+
       const removedIds = new Set<string>();
       let selectedId: string | undefined;
       const deselectedIds = new Set<string>();
-      for (const ch of list) {
+      for (const ch of filteredList) {
         if (ch.type === 'remove') {
           removedIds.add(ch.id);
         } else if (ch.type === 'select') {
@@ -591,7 +604,11 @@ function ModelEditorInner({
         }
       }
 
-      setRfNodes((prev) => changes.applyTo(prev));
+      if (blockedProtected) {
+        flash('入出力ポートノードは削除できません。');
+      }
+
+      setRfNodes((prev) => effectiveChanges.applyTo(prev));
 
       if (selectedId !== undefined) {
         setSelectedNodeId(selectedId);
@@ -608,7 +625,7 @@ function ModelEditorInner({
         }));
       }
     },
-    [updateCurrentGraph]
+    [currentGraph.nodes, updateCurrentGraph]
   );
 
   const onNodeDragStop: OnNodeDrag<Node<AtmosFlowNodeData>> = useCallback(
@@ -695,10 +712,6 @@ function ModelEditorInner({
   const handleAddNode = (op: string) => {
     const meta = NODE_CATALOG[op];
     if (!meta) return;
-    if (!activeSubgraph) {
-      flash('ブロック内部を編集するには Processor 等のノードをダブルクリックしてください。');
-      return;
-    }
     nodeSeqRef.current += 1;
     const seq = nodeSeqRef.current;
     const id = `${op.toLowerCase().slice(0, 6)}_${seq}`;
@@ -973,11 +986,12 @@ function ModelEditorInner({
   };
 
   const handleAddMacroBlock = () => {
-    // Clone the first RepeatBlock's subgraph (or create a fresh Grid residual block) and splice before Decoder
+    // Clone the first RepeatBlock's subgraph (or create a fresh Grid residual block)
     const existingRb = ir.macro_graph.nodes.find((n) => n.op === 'RepeatBlock');
     const templateRef = existingRb ? String(existingRb.params.ref ?? '') : '';
     const templateSg = templateRef && ir.subgraphs[templateRef] ? ir.subgraphs[templateRef] : null;
-    const idx = Object.keys(ir.subgraphs).length + 1;
+    let idx = Object.keys(ir.subgraphs).length + 1;
+    while (ir.subgraphs[`stage_block_${idx}`]) idx += 1;
     const newSgKey = `stage_block_${idx}`;
     const newSg: GraphSpec = templateSg
       ? (JSON.parse(JSON.stringify(templateSg)) as GraphSpec)
@@ -1008,22 +1022,19 @@ function ModelEditorInner({
       ui: { x: 760, y: 120 },
     };
 
-    // Splice before the node feeding ForecastHead (usually Decoder)
-    const headNode = ir.macro_graph.nodes.find((n) => n.op === 'ForecastHead');
-    const decEdge = headNode
-      ? ir.macro_graph.edges.find((e) => e.target === headNode.id && e.target_handle !== 'base')
-      : undefined;
-    const decNodeId = decEdge?.source;
-    const incomingToDec = decNodeId ? ir.macro_graph.edges.find((e) => e.target === decNodeId) : undefined;
-
     let nextEdges = [...ir.macro_graph.edges];
-    if (incomingToDec && decNodeId) {
-      nextEdges = nextEdges.filter((e) => e.id !== incomingToDec.id);
+    const rbOutEdge = existingRb
+      ? ir.macro_graph.edges.find((e) => e.source === existingRb.id)
+      : undefined;
+
+    if (rbOutEdge) {
+      // Splice right after existing RepeatBlock to preserve bottleneck/domain compatibility (UNet/ViT/GNN/AFNO)
+      nextEdges = nextEdges.filter((e) => e.id !== rbOutEdge.id);
       nextEdges.push(
         {
           id: `e_in_${newNodeId}`,
-          source: incomingToDec.source,
-          source_handle: incomingToDec.source_handle,
+          source: rbOutEdge.source,
+          source_handle: rbOutEdge.source_handle,
           target: newNodeId,
           target_handle: 'in',
         },
@@ -1031,10 +1042,38 @@ function ModelEditorInner({
           id: `e_out_${newNodeId}`,
           source: newNodeId,
           source_handle: 'out',
-          target: decNodeId,
-          target_handle: incomingToDec.target_handle,
+          target: rbOutEdge.target,
+          target_handle: rbOutEdge.target_handle,
         }
       );
+    } else {
+      // Fallback: splice before the node feeding ForecastHead (usually Decoder)
+      const headNode = ir.macro_graph.nodes.find((n) => n.op === 'ForecastHead');
+      const decEdge = headNode
+        ? ir.macro_graph.edges.find((e) => e.target === headNode.id && e.target_handle !== 'base')
+        : undefined;
+      const decNodeId = decEdge?.source;
+      const incomingToDec = decNodeId ? ir.macro_graph.edges.find((e) => e.target === decNodeId) : undefined;
+
+      if (incomingToDec && decNodeId) {
+        nextEdges = nextEdges.filter((e) => e.id !== incomingToDec.id);
+        nextEdges.push(
+          {
+            id: `e_in_${newNodeId}`,
+            source: incomingToDec.source,
+            source_handle: incomingToDec.source_handle,
+            target: newNodeId,
+            target_handle: 'in',
+          },
+          {
+            id: `e_out_${newNodeId}`,
+            source: newNodeId,
+            source_handle: 'out',
+            target: decNodeId,
+            target_handle: incomingToDec.target_handle,
+          }
+        );
+      }
     }
 
     const nextMacro = autoLayoutGraph({
@@ -1049,6 +1088,101 @@ function ModelEditorInner({
     });
     setSelectedNodeId(newNodeId);
     flash(`新規 Processor ブロック '${newSgKey}' を挿入しました。ダブルクリックで中身を編集できます。`);
+  };
+
+  const handleAddMacroBranchSubgraph = () => {
+    let idx = Object.keys(ir.subgraphs).length + 1;
+    while (ir.subgraphs[`branch_block_${idx}`]) idx += 1;
+    const newSgKey = `branch_block_${idx}`;
+    const newSg: GraphSpec = {
+      domain: 'Grid',
+      nodes: [
+        { id: 'in', op: 'Input', label: 'Input', params: { port: 'in' }, ui: { x: 40, y: 120 } },
+        { id: 'ln1', op: 'LayerNorm', label: 'LayerNorm', params: { eps: 1e-5 }, ui: { x: 340, y: 120 } },
+        { id: 'lin1', op: 'Linear', label: 'Linear (64)', params: { out_dim: 64 }, ui: { x: 640, y: 120 } },
+        { id: 'out', op: 'Output', label: 'Output', params: { port: 'out' }, ui: { x: 940, y: 120 } },
+      ],
+      edges: [
+        { id: 'br1', source: 'in', source_handle: 'out', target: 'ln1', target_handle: 'in' },
+        { id: 'br2', source: 'ln1', source_handle: 'out', target: 'lin1', target_handle: 'in' },
+        { id: 'br3', source: 'lin1', source_handle: 'out', target: 'out', target_handle: 'in' },
+      ],
+    };
+
+    const newNodeId = `branch_${idx}`;
+    if (selectedEdge && !activeSubgraph) {
+      const srcNode = ir.macro_graph.nodes.find((n) => n.id === selectedEdge.source);
+      const tgtNode = ir.macro_graph.nodes.find((n) => n.id === selectedEdge.target);
+      const srcX = srcNode?.ui.x ?? 100;
+      const srcY = srcNode?.ui.y ?? 160;
+      const tgtX = tgtNode?.ui.x ?? srcX + 260;
+      const tgtY = tgtNode?.ui.y ?? srcY;
+      const needsShift = tgtX - srcX < 460;
+      const shiftX = needsShift ? Math.max(240, 480 - (tgtX - srcX)) : 0;
+      const newX = needsShift ? srcX + 240 : Math.round((srcX + tgtX) / 2);
+      const newY = Math.round((srcY + tgtY) / 2);
+
+      const newNode: NodeSpec = {
+        id: newNodeId,
+        op: 'Subgraph',
+        label: `Branch Subgraph #${idx}`,
+        params: { ref: newSgKey },
+        ui: { x: newX, y: newY },
+      };
+      const nextMacro: GraphSpec = {
+        ...ir.macro_graph,
+        nodes: [
+          ...ir.macro_graph.nodes.map((n) =>
+            needsShift && n.ui.x >= tgtX ? { ...n, ui: { ...n.ui, x: n.ui.x + shiftX } } : n
+          ),
+          newNode,
+        ],
+        edges: [
+          ...ir.macro_graph.edges.filter((e) => e.id !== selectedEdge.id),
+          {
+            id: `e_br_in_${idx}`,
+            source: selectedEdge.source,
+            source_handle: selectedEdge.source_handle,
+            target: newNodeId,
+            target_handle: 'in',
+          },
+          {
+            id: `e_br_out_${idx}`,
+            source: newNodeId,
+            source_handle: 'out',
+            target: selectedEdge.target,
+            target_handle: selectedEdge.target_handle,
+          },
+        ],
+      };
+      onChangeIR({
+        ...ir,
+        macro_graph: nextMacro,
+        subgraphs: { ...ir.subgraphs, [newSgKey]: newSg },
+      });
+      setSelectedEdgeId(null);
+      setSelectedNodeId(newNodeId);
+      flash(`サブグラフ '${newSgKey}' を選択中の配線へ割り込み挿入しました。ダブルクリックで編集できます。`);
+      return;
+    }
+
+    const newNode: NodeSpec = {
+      id: newNodeId,
+      op: 'Subgraph',
+      label: `Branch Subgraph #${idx}`,
+      params: { ref: newSgKey },
+      ui: { x: 680, y: 295 },
+    };
+    onChangeIR({
+      ...ir,
+      macro_graph: {
+        ...ir.macro_graph,
+        nodes: [...ir.macro_graph.nodes, newNode],
+      },
+      subgraphs: { ...ir.subgraphs, [newSgKey]: newSg },
+    });
+    setSelectedNodeId(newNodeId);
+    flash(`独立ブランチ '${newSgKey}' を追加しました。Add / Concat で合流させ、ダブルクリックで内部を編集できます。`);
   };
 
   return (
@@ -1417,21 +1551,36 @@ function ModelEditorInner({
                   )}
                 </div>
                 {!activeSubgraph && (
-                  <button
-                    id="btn-add-macro-block"
-                    type="button"
-                    className="palette-btn"
-                    onClick={handleAddMacroBlock}
-                    title="新しいサブグラフ（RepeatBlock）を Macro 経路に直列挿入します"
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <Plus size={11} />
-                      新規 Processor ブロック挿入
-                    </span>
-                    <span className="domain-chip domain-Any">Macro</span>
-                  </button>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    <button
+                      id="btn-add-macro-block"
+                      type="button"
+                      className="palette-btn"
+                      onClick={handleAddMacroBlock}
+                      title="新しいサブグラフ（RepeatBlock）を既存 Processor 直後の Macro 経路に挿入します"
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <Plus size={11} />
+                        新規 Processor ブロック挿入
+                      </span>
+                      <span className="domain-chip domain-Any">Macro</span>
+                    </button>
+                    <button
+                      id="btn-add-macro-branch"
+                      type="button"
+                      className="palette-btn"
+                      onClick={handleAddMacroBranchSubgraph}
+                      title="独立した Subgraph（並列ブランチ用）を追加します。Macro エッジ選択中なら途中に割り込み挿入します"
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <Plus size={11} />
+                        新規ブランチ Subgraph 追加
+                      </span>
+                      <span className="domain-chip domain-Grid">Sub</span>
+                    </button>
+                  </div>
                 )}
-                {activeSubgraph && selectedEdge && (() => {
+                {selectedEdge && (() => {
                   const sLabel = currentGraph.nodes.find((n) => n.id === selectedEdge.source)?.label ?? selectedEdge.source;
                   const tLabel = currentGraph.nodes.find((n) => n.id === selectedEdge.target)?.label ?? selectedEdge.target;
                   return (
@@ -1479,20 +1628,21 @@ function ModelEditorInner({
                       {ops.map((m) => {
                         const { inDomain, outDomain } = getOpDomains(m.op);
                         const isConv = inDomain !== outDomain && inDomain !== 'Any' && outDomain !== 'Any';
+                        const multiDoms = m.acceptDomains && m.acceptDomains.length > 1 ? m.acceptDomains : null;
                         const isCrossDomain = Boolean(
-                          activeSubgraphDomain &&
-                            inDomain !== 'Any' &&
-                            inDomain !== activeSubgraphDomain
+                          activeSubgraphDomain && !opAcceptsDomain(m.op, activeSubgraphDomain)
                         );
                         const crossHint = isCrossDomain
                           ? `\n※ 現在のサブグラフ入力は ${activeSubgraphDomain} です。${
-                              inDomain === 'Tokens'
-                                ? '手前に PatchEmbed または Grid→Tokens'
-                                : inDomain === 'Mesh'
-                                  ? '手前に Grid→Mesh (GridToMesh)'
-                                  : activeSubgraphDomain === 'Mesh'
-                                    ? '手前に Mesh→Grid (MeshToGrid)'
-                                    : '手前に Unpatchify または Tokens→Grid'
+                              multiDoms
+                                ? '手前に PatchEmbed / Grid→Tokens または Grid→Mesh'
+                                : inDomain === 'Tokens'
+                                  ? '手前に PatchEmbed または Grid→Tokens'
+                                  : inDomain === 'Mesh'
+                                    ? '手前に Grid→Mesh (GridToMesh)'
+                                    : activeSubgraphDomain === 'Mesh'
+                                      ? '手前に Mesh→Grid (MeshToGrid)'
+                                      : '手前に Unpatchify または Tokens→Grid'
                             } を挟むと接続できます。`
                           : '';
                         return (
@@ -1500,7 +1650,6 @@ function ModelEditorInner({
                             key={m.op}
                             type="button"
                             className={`palette-btn ${isCrossDomain ? 'is-cross-domain' : ''}`}
-                            disabled={!activeSubgraph}
                             title={`${m.description}${crossHint}`}
                             onClick={() => handleAddNode(m.op)}
                           >
@@ -1519,6 +1668,18 @@ function ModelEditorInner({
                                 <span style={{ color: `var(--dom-${outDomain.toLowerCase()})` }}>
                                   {outDomain === 'Tokens' ? 'Tok' : outDomain}
                                 </span>
+                              </span>
+                            ) : multiDoms ? (
+                              <span className="domain-transition" title={`${multiDoms.join(' / ')} 両対応`}>
+                                {multiDoms.map((dom, idx) => (
+                                  <span key={dom} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                                    {idx > 0 && <span style={{ color: 'var(--ink-muted)' }}>/</span>}
+                                    <span className={`domain-glyph domain-glyph-${dom}`} />
+                                    <span style={{ color: `var(--dom-${dom.toLowerCase()})` }}>
+                                      {dom === 'Tokens' ? 'Tok' : dom}
+                                    </span>
+                                  </span>
+                                ))}
                               </span>
                             ) : (
                               <span className={`domain-chip domain-${inDomain}`}>
@@ -1734,7 +1895,8 @@ function ModelEditorInner({
                   </div>
                   <div className="mono" style={{ fontSize: 10, color: 'var(--dom-mesh)' }}>[B, V, D]</div>
                   <div style={{ fontSize: 10.5, color: 'var(--ink-secondary)', lineHeight: 1.4 }}>
-                    正二十面体マルチメッシュ。<code>MeshGraphConv</code>（GraphCast 系 GNN）が動作します。
+                    正二十面体マルチメッシュ。<code>MeshGraphConv</code>（GraphCast 系 GNN）や{' '}
+                    <code>MultiHeadSelfAttention</code>（AIFS 系）が動作します。
                   </div>
                 </div>
               </div>
@@ -1791,7 +1953,7 @@ function ModelEditorInner({
                     <span>共通</span>
                   </span>
                   <span style={{ color: 'var(--ink-muted)', fontSize: 10.5 }}>
-                    {activeSubgraph ? '· ドラッグ配線 / Delete切断' : '· Wクリックで内部編集'}
+                    {activeSubgraph ? '· ドラッグ配線 / Delete切断' : '· Wクリックで内部編集 · ドラッグ配線 / Delete切断'}
                   </span>
                 </div>
                 <button
@@ -1837,6 +1999,8 @@ function ModelEditorInner({
                 const shMap = nodeShapes[selectedNode.id] ?? {};
                 const outSh = shMap.out ?? shMap.x ?? Object.values(shMap)[0];
                 const isConv = inDomain !== outDomain && inDomain !== 'Any' && outDomain !== 'Any';
+                const acceptDoms = NODE_CATALOG[selectedNode.op]?.acceptDomains;
+                const multiDoms = acceptDoms && acceptDoms.length > 1 ? acceptDoms : null;
                 return (
                   <div
                     style={{
@@ -1861,6 +2025,16 @@ function ModelEditorInner({
                           <span className={`domain-glyph domain-glyph-${outDomain}`} />
                           <span style={{ color: `var(--dom-${outDomain.toLowerCase()})` }}>{outDomain}</span>
                         </span>
+                      ) : multiDoms && !outSh?.domain ? (
+                        <span className="domain-transition" title={`${multiDoms.join(' / ')} 両対応`}>
+                          {multiDoms.map((dom, idx) => (
+                            <span key={dom} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                              {idx > 0 && <span style={{ color: 'var(--ink-muted)' }}>/</span>}
+                              <span className={`domain-glyph domain-glyph-${dom}`} />
+                              <span style={{ color: `var(--dom-${dom.toLowerCase()})` }}>{dom}</span>
+                            </span>
+                          ))}
+                        </span>
                       ) : (
                         <span className={`domain-chip domain-${outSh?.domain ?? outDomain}`}>
                           <span className={`domain-glyph domain-glyph-${outSh?.domain ?? outDomain}`} />
@@ -1868,7 +2042,7 @@ function ModelEditorInner({
                             ? outSh?.domain
                               ? `共通 (${outSh.domain})`
                               : '共通 (Any)'
-                            : outDomain}
+                            : (outSh?.domain ?? outDomain)}
                         </span>
                       )}
                       {outSh?.label && (
@@ -1967,23 +2141,21 @@ function ModelEditorInner({
                   {selectedEdge.source}.{selectedEdge.source_handle} → {selectedEdge.target}.{selectedEdge.target_handle}
                 </p>
               </div>
-              {activeSubgraph && (
-                <div className="diag-card ok" style={{ gap: 5 }}>
-                  <strong>途中にノードを割り込み挿入できます</strong>
-                  <p>左の「ノードパレット」からノードをクリックすると、この配線の途中に自動で接続されます。</p>
-                  {leftTab !== 'palette' && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      style={{ alignSelf: 'flex-start' }}
-                      onClick={() => setLeftTab('palette')}
-                    >
-                      <Plus size={11} />
-                      ノードパレットを開く
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="diag-card ok" style={{ gap: 5 }}>
+                <strong>途中にノードを割り込み挿入できます</strong>
+                <p>左の「ノードパレット」からノードをクリックすると、この配線の途中に自動で接続されます。</p>
+                {leftTab !== 'palette' && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    style={{ alignSelf: 'flex-start' }}
+                    onClick={() => setLeftTab('palette')}
+                  >
+                    <Plus size={11} />
+                    ノードパレットを開く
+                  </button>
+                )}
+              </div>
               <button type="button" className="btn btn-sm btn-danger" onClick={handleDeleteSelected}>
                 <Trash2 size={12} />
                 この配線を切断

@@ -350,7 +350,14 @@ function inferOp(
       return { outs: { out: inp }, params: 0, flops: 0, errs };
     }
     case 'MultiHeadSelfAttention': {
-      if (inp.domain !== 'Tokens') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] MultiHeadSelfAttention は Tokens 入力が必要です（現在: ${inp.domain}）。手前に PatchEmbed または Grid→Tokens を挟んでください。`] };
+      if (inp.domain !== 'Tokens' && inp.domain !== 'Mesh') {
+        return {
+          outs: {},
+          params: 0,
+          flops: 0,
+          errs: [`[${scope}:${node.id}] MultiHeadSelfAttention は Tokens または Mesh 入力が必要です（現在: ${inp.domain}）。手前に PatchEmbed / Grid→Tokens または Grid→Mesh を挟んでください。`],
+        };
+      }
       const heads = Math.max(1, Number(p.heads ?? 4));
       if (dIn % heads !== 0) errs.push(`[${scope}:${node.id}] heads=${heads} が D=${dIn} を割り切れません。`);
       const nTok = inp.dims[1];
@@ -450,7 +457,7 @@ function estimateOpActBytes(
   const outElems = out && out.dims.length > 0 ? spatialSize(out) * out.dims[out.dims.length - 1] : 0;
   const p = node.params;
 
-  if (op === 'MultiHeadSelfAttention' && inp && inp.domain === 'Tokens') {
+  if (op === 'MultiHeadSelfAttention' && inp && (inp.domain === 'Tokens' || inp.domain === 'Mesh')) {
     const nTok = inp.dims[1];
     const d = inp.dims[inp.dims.length - 1];
     const heads = Math.max(1, Number(p.heads ?? 4));
@@ -628,12 +635,23 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
           headMode = String(node.params.mode ?? 'residual_diff_norm');
           if (inpMap.base) hasGlobalSkip = true;
         }
+        if (node.op === 'CircularConv2d') padModes.add(String(node.params.pad_mode ?? 'spherical'));
         const r = inferOp(node, inpMap, ds, 'macro');
         errors.push(...r.errs);
         macroNodeShapes[node.id] = r.outs;
         totalParams += r.params;
         totalFlops += r.flops;
         totalActBytes += estimateOpActBytes(node, inpMap, r.outs);
+        nodeDiags.push({
+          node_id: node.id,
+          scope: 'macro',
+          op: node.op,
+          out_shape: r.outs.out ?? (Object.values(r.outs)[0] ?? null),
+          params: r.params,
+          grad_norm: 1.0,
+          grad_health: r.errs.length ? 'error' : 'ok',
+          note: r.errs.join('; '),
+        });
       }
     }
   }
@@ -893,7 +911,12 @@ export function autoLayoutGraph(graph: GraphSpec): GraphSpec {
     list.forEach((n, idx) => {
       const x = 40 + col * 345;
       if (isMacro) {
-        const y = n.op === 'WeatherInput' || n.op === 'ForecastHead' ? 175 : 55;
+        const y =
+          list.length > 1
+            ? 40 + idx * 165
+            : n.op === 'WeatherInput' || n.op === 'ForecastHead'
+              ? 175
+              : 55;
         posMap.set(n.id, { x, y });
       } else if (hasResidualAdds) {
         const isSpine = spineOps.has(n.op);

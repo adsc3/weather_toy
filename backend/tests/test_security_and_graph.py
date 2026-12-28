@@ -576,6 +576,183 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
             y_240 = model_240(torch.randn(1, 121, 240, c_in), torch.randn(1, 121, 240, 1))
             self.assertEqual(tuple(y_240.shape), (1, 121, 240, 1))
 
+    def test_unet_preset_has_true_macro_skip_across_all_resolutions(self) -> None:
+        """UNet型 preset has a genuine Macro Concat skip connection (stem -> skip_cat.b) across all 3 resolutions."""
+        raw = json.loads((PRESETS_DIR / "tiny_unet.json").read_text(encoding="utf-8"))
+        unet_ir = ModelIR.model_validate(raw)
+        self.assertEqual(unet_ir.name, "UNet型")
+
+        skip_edges = [
+            e for e in unet_ir.macro_graph.edges
+            if e.source == "stem" and e.target == "skip_cat" and e.target_handle == "b"
+        ]
+        self.assertEqual(len(skip_edges), 1)
+        up_edges = [
+            e for e in unet_ir.macro_graph.edges
+            if e.source == "up" and e.target == "skip_cat" and e.target_handle == "a"
+        ]
+        self.assertEqual(len(up_edges), 1)
+
+        for res, lat, lon in (("64x32", 32, 64), ("128x64", 64, 128), ("240x121", 121, 240)):
+            ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution=res)
+            val = validate_and_infer(unet_ir, ds)
+            self.assertTrue(val.valid, f"UNet型 failed at {res}: {val.errors}")
+            self.assertEqual(val.ln_style, "pre")
+            self.assertTrue(val.has_global_skip)
+            self.assertEqual(val.macro_node_shapes["skip_cat"]["out"].dims, [1, lat, lon, 128])
+            self.assertEqual(val.macro_node_shapes["dec"]["out"].dims, [1, lat, lon, 64])
+            code = generate_pytorch_code(unet_ir, ds)
+            ast.parse(code)
+            self.assertIn("torch.cat(", code)
+
+        if server.TORCH_AVAILABLE:
+            import torch
+            from weather_toy.graph.compiler import compile_model, real_dry_run
+
+            ds_64 = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+            val_64 = validate_and_infer(unet_ir, ds_64)
+            dry = real_dry_run(unet_ir, ds_64)
+            self.assertTrue(dry["torch_verified"])
+            self.assertFalse(dry["has_nan"])
+            self.assertEqual(dry["output_shape"], [2, 32, 64, 1])
+            self.assertEqual(dry["actual_params"], val_64.total_params)
+
+            ds_240 = DatasetConfig(variables=["Z500"], history_steps=2, resolution="240x121")
+            val_240 = validate_and_infer(unet_ir, ds_240)
+            model_240 = compile_model(unet_ir, ds_240)
+            c_in = val_240.macro_node_shapes["in"]["x"].dims[-1]
+            y_240 = model_240(torch.randn(1, 121, 240, c_in), torch.randn(1, 121, 240, 1))
+            self.assertEqual(tuple(y_240.shape), (1, 121, 240, 1))
+
+    def test_mhsa_on_mesh_aifs_style_and_macro_parallel_branches(self) -> None:
+        """MHSA works on Mesh (AIFS-style), still rejects Grid, and Macro dual-branch (Conv + GNN -> Add) runs end-to-end."""
+        ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+
+        # (a) AIFS-style: GridToMesh -> RepeatBlock(LN + MHSA + LN + MLP on Mesh) -> MeshToGrid -> ForecastHead
+        aifs_ir = ModelIR(
+            name="aifs-hybrid",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="enc", op="GridToMesh", params={"mesh_level": 2, "embed_dim": 64, "k_neighbors": 3}),
+                    NodeSpec(id="proc", op="RepeatBlock", params={"ref": "mesh_attn_block", "repeat": 2, "share_weights": False}),
+                    NodeSpec(id="dec", op="MeshToGrid", params={"out_dim": 32, "k_neighbors": 3}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "residual_diff_norm"}),
+                ],
+                edges=[
+                    EdgeSpec(id="a1", source="in", source_handle="x", target="enc", target_handle="in"),
+                    EdgeSpec(id="a2", source="enc", source_handle="out", target="proc", target_handle="in"),
+                    EdgeSpec(id="a3", source="proc", source_handle="out", target="dec", target_handle="in"),
+                    EdgeSpec(id="a4", source="dec", source_handle="out", target="head", target_handle="delta"),
+                    EdgeSpec(id="a_skip", source="in", source_handle="prog_last", target="head", target_handle="base"),
+                ],
+            ),
+            subgraphs={
+                "mesh_attn_block": GraphSpec(
+                    domain="Mesh",
+                    nodes=[
+                        NodeSpec(id="i", op="Input", params={"port": "in"}),
+                        NodeSpec(id="ln1", op="LayerNorm", params={"eps": 1e-5}),
+                        NodeSpec(id="attn", op="MultiHeadSelfAttention", params={"heads": 4, "dropout": 0.0}),
+                        NodeSpec(id="add1", op="Add"),
+                        NodeSpec(id="ln2", op="LayerNorm", params={"eps": 1e-5}),
+                        NodeSpec(id="mlp", op="MLP", params={"ratio": 2, "act": "gelu", "out_dim": 64}),
+                        NodeSpec(id="add2", op="Add"),
+                        NodeSpec(id="o", op="Output", params={"port": "out"}),
+                    ],
+                    edges=[
+                        EdgeSpec(id="e1", source="i", source_handle="out", target="ln1", target_handle="in"),
+                        EdgeSpec(id="e2", source="ln1", source_handle="out", target="attn", target_handle="in"),
+                        EdgeSpec(id="e3", source="i", source_handle="out", target="add1", target_handle="a"),
+                        EdgeSpec(id="e4", source="attn", source_handle="out", target="add1", target_handle="b"),
+                        EdgeSpec(id="e5", source="add1", source_handle="out", target="ln2", target_handle="in"),
+                        EdgeSpec(id="e6", source="ln2", source_handle="out", target="mlp", target_handle="in"),
+                        EdgeSpec(id="e7", source="add1", source_handle="out", target="add2", target_handle="a"),
+                        EdgeSpec(id="e8", source="mlp", source_handle="out", target="add2", target_handle="b"),
+                        EdgeSpec(id="e9", source="add2", source_handle="out", target="o", target_handle="in"),
+                    ],
+                ),
+            },
+        )
+        val_aifs = validate_and_infer(aifs_ir, ds)
+        self.assertTrue(val_aifs.valid, val_aifs.errors)
+        self.assertEqual(val_aifs.subgraph_node_shapes["mesh_attn_block"]["attn"]["out"].domain, "Mesh")
+        self.assertEqual(val_aifs.subgraph_node_shapes["mesh_attn_block"]["attn"]["out"].dims, [1, 162, 64])
+        self.assertEqual(val_aifs.ln_style, "pre")
+        self.assertGreater(val_aifs.estimated_vram_gb, 0.4)
+        aifs_code = generate_pytorch_code(aifs_ir, ds)
+        ast.parse(aifs_code)
+        self.assertIn("MultiHeadSelfAttention(64, heads=4", aifs_code)
+
+        # (b) MHSA must still reject Grid domain directly
+        bad_grid_attn = ModelIR(
+            name="bad-grid-attn",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="proj", op="Linear", params={"out_dim": 32}),
+                    NodeSpec(id="attn", op="MultiHeadSelfAttention", params={"heads": 4, "dropout": 0.0}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "direct"}),
+                ],
+                edges=[
+                    EdgeSpec(id="e1", source="in", source_handle="x", target="proj", target_handle="in"),
+                    EdgeSpec(id="e2", source="proj", source_handle="out", target="attn", target_handle="in"),
+                    EdgeSpec(id="e3", source="attn", source_handle="out", target="head", target_handle="delta"),
+                ],
+            ),
+            subgraphs={},
+        )
+        val_bad = validate_and_infer(bad_grid_attn, ds)
+        self.assertFalse(val_bad.valid)
+        self.assertTrue(any("Tokens または Mesh" in err for err in val_bad.errors))
+
+        # (c) Macro parallel dual-branch: CircularConv2d branch + GridToMesh -> MeshGraphConv -> MeshToGrid merged via Macro Add
+        dual_ir = ModelIR(
+            name="macro-dual-conv-gnn",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="conv_br", op="CircularConv2d", params={"kernel_size": 3, "out_dim": 32, "pad_mode": "spherical"}),
+                    NodeSpec(id="g2m", op="GridToMesh", params={"mesh_level": 1, "embed_dim": 32, "k_neighbors": 3}),
+                    NodeSpec(id="mpnn", op="MeshGraphConv", params={"multimesh": True, "aggr": "mean"}),
+                    NodeSpec(id="m2g", op="MeshToGrid", params={"out_dim": 32, "k_neighbors": 3}),
+                    NodeSpec(id="merge", op="Add"),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "residual_diff_norm"}),
+                ],
+                edges=[
+                    EdgeSpec(id="d1", source="in", source_handle="x", target="conv_br", target_handle="in"),
+                    EdgeSpec(id="d2", source="in", source_handle="x", target="g2m", target_handle="in"),
+                    EdgeSpec(id="d3", source="g2m", source_handle="out", target="mpnn", target_handle="in"),
+                    EdgeSpec(id="d4", source="mpnn", source_handle="out", target="m2g", target_handle="in"),
+                    EdgeSpec(id="d5", source="conv_br", source_handle="out", target="merge", target_handle="a"),
+                    EdgeSpec(id="d6", source="m2g", source_handle="out", target="merge", target_handle="b"),
+                    EdgeSpec(id="d7", source="merge", source_handle="out", target="head", target_handle="delta"),
+                    EdgeSpec(id="d_skip", source="in", source_handle="prog_last", target="head", target_handle="base"),
+                ],
+            ),
+            subgraphs={},
+        )
+        val_dual = validate_and_infer(dual_ir, ds)
+        self.assertTrue(val_dual.valid, val_dual.errors)
+        self.assertEqual(val_dual.macro_node_shapes["merge"]["out"].dims, [1, 32, 64, 32])
+        dual_code = generate_pytorch_code(dual_ir, ds)
+        ast.parse(dual_code)
+
+        if server.TORCH_AVAILABLE:
+            from weather_toy.graph.compiler import real_dry_run
+
+            dry_aifs = real_dry_run(aifs_ir, ds)
+            self.assertTrue(dry_aifs["torch_verified"])
+            self.assertFalse(dry_aifs["has_nan"])
+            self.assertEqual(dry_aifs["output_shape"], [2, 32, 64, 1])
+            self.assertEqual(dry_aifs["actual_params"], val_aifs.total_params)
+
+            dry_dual = real_dry_run(dual_ir, ds)
+            self.assertTrue(dry_dual["torch_verified"])
+            self.assertFalse(dry_dual["has_nan"])
+            self.assertEqual(dry_dual["output_shape"], [2, 32, 64, 1])
+            self.assertEqual(dry_dual["actual_params"], val_dual.total_params)
+
 
 if __name__ == "__main__":
     unittest.main()

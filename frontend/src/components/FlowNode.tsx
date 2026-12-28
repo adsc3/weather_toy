@@ -39,8 +39,21 @@ export const FlowNode = memo(function FlowNode({ data, selected }: NodeProps) {
   const inputs = meta?.inputs ?? [{ id: 'in' }];
   const outputs = meta?.outputs ?? [{ id: 'out' }];
   const { inDomain: opIn, outDomain: opOut } = getOpDomains(d.op);
-  const effectiveIn: DomainKind = opIn !== 'Any' ? opIn : (d.inDomain ?? 'Any');
-  const effectiveOut: DomainKind = opOut !== 'Any' ? opOut : (d.outDomain ?? d.inDomain ?? 'Any');
+  const acceptDoms = meta?.acceptDomains;
+  const effectiveIn: DomainKind = acceptDoms
+    ? d.inDomain && acceptDoms.includes(d.inDomain)
+      ? d.inDomain
+      : opIn
+    : opIn !== 'Any'
+      ? opIn
+      : (d.inDomain ?? 'Any');
+  const effectiveOut: DomainKind = acceptDoms
+    ? d.outDomain && acceptDoms.includes(d.outDomain)
+      ? d.outDomain
+      : effectiveIn
+    : opOut !== 'Any'
+      ? opOut
+      : (d.outDomain ?? d.inDomain ?? 'Any');
   const isTransition =
     inputs.length > 0 &&
     outputs.length > 0 &&

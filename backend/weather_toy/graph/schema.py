@@ -612,9 +612,9 @@ def _infer_single_op(
         return {"out": inp}, 0, 0, errs
 
     if op == "MultiHeadSelfAttention":
-        if inp.domain != "Tokens":
+        if inp.domain not in ("Tokens", "Mesh"):
             errs.append(
-                f"[{scope}:{node.id}] MultiHeadSelfAttention は Tokens 入力が必要です（現在: {inp.domain}）。手前に PatchEmbed または Grid→Tokens を挟んでください。"
+                f"[{scope}:{node.id}] MultiHeadSelfAttention は Tokens または Mesh 入力が必要です（現在: {inp.domain}）。手前に PatchEmbed / Grid→Tokens または Grid→Mesh を挟んでください。"
             )
             return {}, 0, 0, errs
         heads = max(1, int(p.get("heads", 4)))
@@ -753,7 +753,7 @@ def _estimate_op_act_bytes(
     out_elems = (_spatial_size(out) * out.dims[-1]) if (out is not None and out.dims) else 0
     p = node.params
 
-    if op == "MultiHeadSelfAttention" and inp is not None and inp.domain == "Tokens":
+    if op == "MultiHeadSelfAttention" and inp is not None and inp.domain in ("Tokens", "Mesh"):
         n_tok = inp.dims[1]
         d = inp.dims[-1]
         heads = max(1, int(p.get("heads", 4)))

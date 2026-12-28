@@ -32,6 +32,7 @@ export interface OpMeta {
   domain: DomainKind;
   inDomain?: DomainKind;
   outDomain?: DomainKind;
+  acceptDomains?: SpatialDomain[];
   inputs: HandleDef[];
   outputs: HandleDef[];
   defaultParams: Record<string, string | number | boolean>;
@@ -48,6 +49,16 @@ export function getOpDomains(op: string): { inDomain: DomainKind; outDomain: Dom
     inDomain: meta.inDomain ?? meta.domain,
     outDomain: meta.outDomain ?? meta.domain,
   };
+}
+
+export function opAcceptsDomain(op: string, dom: SpatialDomain): boolean {
+  const meta = NODE_CATALOG[op];
+  if (!meta) return true;
+  if (meta.acceptDomains && meta.acceptDomains.length > 0) {
+    return meta.acceptDomains.includes(dom);
+  }
+  const { inDomain } = getOpDomains(op);
+  return inDomain === 'Any' || inDomain === dom;
 }
 
 export const NODE_CATALOG: Record<string, OpMeta> = {
@@ -404,6 +415,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     category: '空間ミキサー',
     shortLabel: 'MultiHeadAttn',
     domain: 'Tokens',
+    acceptDomains: ['Tokens', 'Mesh'],
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
     defaultParams: { heads: 4, dropout: 0.0 },
@@ -413,7 +425,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: '全パッチ間の大域相関を計算する Self-Attention（SDPA）。',
+    description: '全要素間の大域相関を計算する Self-Attention（SDPA・Tokens / Mesh 両対応: ViT / AIFS 系）。',
   },
   CircularConv2d: {
     op: 'CircularConv2d',
