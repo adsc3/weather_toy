@@ -1,36 +1,37 @@
 # AtmosToy Studio (`weather-toy`)
 
-**AtmosToy Studio** は、全球 `64×32` (5.625°) / `128×64` (2.8125°) / `240×121` (1.5°) の WeatherBench 2 ERA5 格子スケールで AI 気象モデル（Encoder–Processor–Decoder）を **GUI 上のノード操作で自由に組み替え、本物の ERA5 データ取得・PyTorch 実学習・WeatherBench 準拠の Forecast Verification まで完結できる教育向け OSS サンドボックス（MIT ライセンス）** です。
+**AtmosToy Studio** は、WeatherBench 2 の ERA5 データ（`64×32` / `128×64` / `240×121`）を使い、ブラウザ上で AI 気象モデル（Encoder–Processor–Decoder）の設計・PyTorch 学習・予報検証までを行える OSS サンドボックスです。
 
-> **English Summary:** An MIT-licensed, browser-based educational sandbox for fetching real WeatherBench 2 ERA5 reanalysis & climatology data (`64×32`, `128×64`, `240×121`), editing Encoder–Processor–Decoder DAG architectures visually (`UNet`, `ViT`, spherical multi-mesh `GNN`, `AFNO`), training them dynamically in Pure PyTorch, and running full meteorological forecast verification.
+> **English Summary:** A browser-based sandbox for experimenting with global AI weather models on WeatherBench 2 ERA5 data (`64×32`, `128×64`, `240×121`)—covering data fetching, visual DAG model editing (`UNet`, `ViT`, `GNN`, `AFNO`), PyTorch training, and forecast verification. (MIT License)
 
 ---
 
-## 4タブ構成の機能
+## 主な機能
 
-1. **Data Studio（実 ERA5 / WeatherBench 2 取得・差分キャッシュ・プレビュー）**
-   - 公開 GCS Zarr（`64×32` / `240×121`）および公式 1990–2019 気候値 Zarr を **API キー不要（匿名アクセス）** で直接スライス取得（`128×64` は `240×121` キャッシュからのローカル再格子化で追加 DL ゼロにも対応）
-   - 変数×年ごとの共有差分キャッシュ、単位変換（Z500 → `m`, MSLP → `hPa` 等）・カスタム ERA5 要素追加・**Train 期間のみの標準化統計量算出**による時間リーク防止
-   - 取得済みデータパックの本物の ERA5 天気図（等高度線・海岸線・実日時）プレビュー
-2. **Model Editor（2階層ノードベース DAG エディタ）**
-   - 4 つの組み込みテンプレート（**UNet型 / ViT型 / GNN型 / AFNO型**）とマクロ構造（`WeatherInput → Encoder → Processor(×N) → Decoder → ForecastHead`）＋ダブルクリックで展開するミクロ DAG（`LayerNorm`, `RMSNorm`, `MultiHeadSelfAttention`, `CircularConv2d`, `SpectralConv2d`, `GridToMesh`, `MeshGraphConv`, `MeshToGrid`, `MLP`, `Add`, `LayerScaleAdd`, `Concat`）
-   - 全テンソルを **Channel-Last 規約（`Grid` / `Tokens` / `Mesh` の 3 型）** に統一し、Pure PyTorch の正二十面体マルチメッシュ GNN（PyG 不要）・リアルタイム形状推論・奇数緯度 (`240×121`) 自動パディング＆復元・ViT 推奨 `patch_size` ワンクリック適用・**PyTorch 実測 Dry-Run**・`Pre-LN ⇄ Post-LN` 切替・Pure PyTorch `.py` コード書き出しに対応
-3. **Train & Forecast（動的 PyTorch コンパイル＋実学習）**
-   - 編集した JSON IR をそのまま `nn.Module` へ動的コンパイル（`graph/compiler.py`）し、CUDA / MPS / CPU 上で実学習（AdamW + Cosine LR + 配合 Loss デザイナ／カスタム PyTorch Loss + 編集可能な Rollout カリキュラム）
-   - 学習完了時にモデル重み (`model.pt`) とテスト期間のフル検証結果 (`verification.json`) を `--work-dir/runs/<run_id>/` に自動保存
-4. **Verification（WeatherBench 2 準拠 Forecast Verification パネル）**
-   - 複数 Run のオーバーレイ比較（設定 Diff ハイライト・フォルダ整理・改名・削除・学習画面へのレシピ復元）
-   - **緯度重み付き RMSE**（vs 持続予報・実気候値）、**実気候値基準 ACC**、**Skill Horizon（ACC = 0.6 到達時間）**、**Bias（系統誤差）**、**Activity Ratio（ぼやけ指標）**、**中高緯度東西パワースペクトル**
-   - **空間誤差分布マップ**（空間 RMSE / 空間 Mean Bias）と **地域別スキル表**（Global / 北半球中高緯度 / 熱帯 / 南半球中高緯度 / 東アジア・日本周辺）
-   - **実テスト事例ロールアウト（Best / Median / Worst 自動タグ）** と、**学習済み PyTorch 重みを使った実バタフライ効果摂動ロールアウト**
+1. **Data Studio（データ取得・前処理・プレビュー）**
+   - 公開 GCS 上の WeatherBench 2 ERA5 Zarr（`64×32` / `128×64` / `240×121`）および 1990–2019 気候値 Zarr を API キー不要で取得
+   - 変数×年ごとの差分キャッシュ、単位変換（Z500 → `m`, MSLP → `hPa` など）、カスタム変数の追加、Train 期間のみを用いた標準化
+   - 取得済みデータの天気図プレビュー（等高度線・海岸線）
+2. **Model Editor（ノードベース DAG エディタ）**
+   - 4 つの組み込みテンプレート（`UNet型` / `ViT型` / `GNN型` / `AFNO型`）をベースに、マクロ構造とサブグラフ内部の DAG を 2 階層で編集
+   - テンソルを Channel-Last の 3 型（`Grid` / `Tokens` / `Mesh`）に統一し、球面畳み込み・Attention・スペクトル層・正二十面体マルチメッシュ GNN などのブロックを組み合わせ可能
+   - リアルタイム形状推論、PyTorch Dry-Run、`Pre-LN ⇄ Post-LN` 切替、スタンドアロン PyTorch コード（`.py`）出力
+3. **Train & Forecast（学習・推論）**
+   - 編集したモデル IR を `nn.Module` に動的コンパイルし、CUDA / MPS / CPU 上で学習（AdamW、LR スケジューラ、複合 Loss / カスタム PyTorch Loss、Rollout カリキュラム）
+   - 学習完了時にモデル重み（`model.pt`）とテスト期間の検証結果（`verification.json`）を `--work-dir/runs/<run_id>/` に保存
+4. **Verification（予報検証）**
+   - 複数 Run の比較（設定差分の表示、フォルダ整理・改名・削除、学習設定の復元）
+   - WeatherBench 2 準拠の検証指標：緯度重み付き RMSE（持続予報・気候値比較）、ACC、Skill Horizon（ACC = 0.6 到達時間）、Bias、Activity Ratio、東西パワースペクトル
+   - 空間誤差マップ（RMSE / Mean Bias）と地域別スキル表（Global / 北半球中高緯度 / 熱帯 / 南半球中高緯度 / 東アジア・日本周辺）
+   - テスト事例のロールアウト比較（Best / Median / Worst、基準モデルとの差分マップ）および初期値摂動ロールアウト実験
 
 ---
 
 ## クイックスタート（Windows / macOS / Linux）
 
-### かんたんセットアップ（おすすめ・NVIDIA GPU 自動判定）
+### 自動セットアップ（推奨）
 
-`scripts/install.py` が `nvidia-smi` から NVIDIA GPU とドライバ CUDA バージョンを自動判定して **CUDA 版 PyTorch** を導入し、バックエンド＋フロントエンドを一括ビルドします（Windows の PowerShell でも `npm.cmd` を自動選択するため ExecutionPolicy に引っかかりません）。
+`scripts/install.py` が GPU 環境を判定して PyTorch を導入し、バックエンドとフロントエンドを一括でセットアップします。
 
 ```bash
 git clone https://github.com/adsc3/weather_toy.git
@@ -48,25 +49,25 @@ cd ../backend && pip install --prefer-binary -e ".[ml]"
 weather-toy launch --work-dir ./workspace
 ```
 
-※PyTorch / Zarr を入れずに UI だけ試す場合は `pip install -e .` のみでもデモモードで起動します。
+※ PyTorch / Zarr を入れずに UI のみ確認する場合は、`backend` で `pip install -e .` のみ実行してください。
 
 ---
 
-## Google Colab で試す（無料 T4 GPU 対応）
+## Google Colab で実行する
 
-Colab には **CUDA 版 PyTorch と Node.js がプリインストール済み** のため、追加アカウント（ngrok 等）不要・約 1〜2 分で GPU 付き GUI を起動できます。
+Colab 環境（T4 GPU など）では、プリインストール済みの CUDA 版 PyTorch と Node.js をそのまま利用して起動できます。
 
-### 方法 A: ノートブックをそのまま開く（おすすめ）
+### 方法 A: 同梱ノートブックを開く
 
-リポジトリ同梱の [`notebooks/AtmosToy_Studio_Colab.ipynb`](./notebooks/AtmosToy_Studio_Colab.ipynb) を Google Colab で開き、**「ランタイム」→「ランタイムのタイプを変更」→ `T4 GPU`** を選んで上から実行してください。
+[`notebooks/AtmosToy_Studio_Colab.ipynb`](./notebooks/AtmosToy_Studio_Colab.ipynb) を Google Colab で開き、**「ランタイム」→「ランタイムのタイプを変更」→ `T4 GPU`** を選んで上から実行してください。
 
-- Colab 直リンク:
+- Colab リンク:
   `https://colab.research.google.com/github/adsc3/weather_toy/blob/main/notebooks/AtmosToy_Studio_Colab.ipynb`
 
-### 方法 B: 新規 Colab ノートブックにコピペして起動
+### 方法 B: 新規ノートブックから起動する
 
-1. Google Colab で新規ノートブックを作成し、**「ランタイム」→「ランタイムのタイプを変更」→ `T4 GPU`** に切り替えます。
-2. **セル 1（取得＆セットアップ）** を実行します（Colab 既存の CUDA PyTorch をそのまま利用します）：
+1. Google Colab で新規ノートブックを作成し、ランタイムのタイプを **`T4 GPU`** に変更します。
+2. **セル 1（取得＆セットアップ）** を実行します：
 
 ```python
 import os, subprocess
@@ -78,13 +79,12 @@ if not os.path.isdir(REPO_DIR):
         "https://github.com/adsc3/weather_toy.git", REPO_DIR,
     ])
 
-# 既存 CUDA PyTorch を活かしてバックエンド依存のみ導入 + フロントエンドビルド
 subprocess.check_call(["pip", "install", "-q", "--prefer-binary", "-e", f"{REPO_DIR}/backend[ml]"])
 subprocess.check_call(["npm", "install", "--no-audit", "--no-fund"], cwd=f"{REPO_DIR}/frontend")
 subprocess.check_call(["npm", "run", "build"], cwd=f"{REPO_DIR}/frontend")
 ```
 
-3. **セル 2（サーバー起動＆GUI を別タブで開く）** を実行します：
+3. **セル 2（サーバー起動＆GUI を開く）** を実行します：
 
 ```python
 import os, subprocess, time, urllib.request
@@ -111,25 +111,24 @@ for _ in range(30):
     except Exception:
         time.sleep(1)
 
-# Colab 標準プロキシ経由で別タブ起動（ngrok 等不要）
-output.serve_kernel_port_as_window(8000, anchor_text="🚀 AtmosToy Studio を別タブで開く")
+output.serve_kernel_port_as_window(8000, anchor_text="AtmosToy Studio を別タブで開く")
 ```
 
-#### Google Colab (T4 / RAM 12.7GB / VRAM 15GB) での利用ヒント
-- **データ永続化**: セッション切断後も ERA5 キャッシュや学習済み Run を残したい場合は、セル 2 の前に `from google.colab import drive; drive.mount('/content/drive')` を実行し、`WORK_DIR = "/content/drive/MyDrive/atmostoy_workspace"` に指定してください。
-- **解像度の目安**:
-  - `64×32 (5.625°)`: 全モデルが数秒〜数十秒で学習でき、試行錯誤に最適。
-  - `128×64 (2.8125°)`: T4 でも快適（ViT は推奨 `patch_size=4` をワンクリック適用）。
-  - `240×121 (1.5°)`: T4 の場合、年数・変数数を絞って RAM 12.7GB 以内に収め、ViT は推奨 `patch_size=8` を適用してください。
-- **別タブが開けない場合**: ブラウザのサードパーティ Cookie ブロック等で Colab プロキシが弾かれる場合は、セル内で `output.serve_kernel_port_as_iframe(8000, height=900)` を利用するか、Colab ドメインの Cookie を許可してください。
+#### Colab 利用時のメモ
+- **データ永続化**: セッション切断後もキャッシュや Run を残したい場合は、セル 2 の前に `from google.colab import drive; drive.mount('/content/drive')` を実行し、`WORK_DIR = "/content/drive/MyDrive/atmostoy_workspace"` に変更してください。
+- **解像度の目安（T4 / RAM 12.7GB / VRAM 15GB）**:
+  - `64×32 (5.625°)`: 学習が速く、モデル構造の試行錯誤向け。
+  - `128×64 (2.8125°)`: T4 で動作（ViT は `patch_size=4` 推奨）。
+  - `240×121 (1.5°)`: RAM 12.7GB 以内に収まるよう年数・変数数を絞って利用（ViT は `patch_size=8` 推奨）。
+- **別タブが開けない場合**: ブラウザのサードパーティ Cookie 制限等で弾かれる場合は、`output.serve_kernel_port_as_iframe(8000, height=900)` を使うか Colab ドメインの Cookie を許可してください。
 
 ---
 
 ## セキュリティ上の注意
 
-AtmosToy Studio は **信頼されたローカル環境または個人の Google Colab ランタイム向けの単一ユーザー教育ツール** として設計されています。
+AtmosToy Studio は、ローカル環境または個人の Google Colab ランタイムでの利用を想定しています。
 
-- 任意の PyTorch Loss 式を記述・実行できる **Custom PyTorch Loss 機能** を備えているため、認証なしでインターネットや共有ネットワークへ公開（`--host 0.0.0.0` での外部公開、公開トンネル URL の共有等）しないでください。
+- 任意の PyTorch Loss 式を実行できる **Custom PyTorch Loss 機能** を備えているため、認証なしでインターネットや共有ネットワークへ公開（`--host 0.0.0.0` での外部公開、公開トンネル URL の共有等）しないでください。
 - 既定では `127.0.0.1` にバインドされ、CORS もローカル開発オリジンのみに制限されています。
 
 ---
