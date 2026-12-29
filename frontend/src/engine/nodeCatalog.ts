@@ -562,7 +562,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     ],
     allowInMacro: false,
     allowInSubgraph: true,
-    description: '点ごとのチャネル MLP（Grid / Tokens 共通）。',
+    description: '点ごとのチャネル MLP（Grid / Tokens / Mesh 共通）。',
   },
   Linear: {
     op: 'Linear',

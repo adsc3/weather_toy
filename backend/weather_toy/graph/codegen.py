@@ -15,9 +15,15 @@ def _safe_ident(raw: str) -> str:
     return cleaned
 
 
-def _camel(raw: str) -> str:
+def _camel(raw: str, default: str = "SubgraphBlock") -> str:
     parts = [p for p in re.split(r"[^0-9a-zA-Z]+", raw) if p]
-    return "".join(p[:1].upper() + p[1:] for p in parts) or "SubgraphBlock"
+    if not parts:
+        return default
+    name = "".join(p[:1].upper() + p[1:] for p in parts)
+    if name[0].isdigit():
+        prefix = "Model" if default == "AtmosToyModel" else "Block"
+        return f"{prefix}{name}"
+    return name
 
 
 def _topo_order(graph: GraphSpec) -> list[NodeSpec]:
@@ -446,10 +452,10 @@ def build_icosahedron_mesh(
 
 def grid_unit_xyz(lat: int, lon: int) -> torch.Tensor:
     if lat % 2 == 1:
-        lats = torch.linspace(-0.5 * math.pi, 0.5 * math.pi, lat, dtype=torch.float32)
+        lats = torch.linspace(0.5 * math.pi, -0.5 * math.pi, lat, dtype=torch.float32)
     else:
         step = math.pi / lat
-        lats = torch.linspace(-0.5 * math.pi + 0.5 * step, 0.5 * math.pi - 0.5 * step, lat, dtype=torch.float32)
+        lats = torch.linspace(0.5 * math.pi - 0.5 * step, -0.5 * math.pi + 0.5 * step, lat, dtype=torch.float32)
     lons = torch.arange(lon, dtype=torch.float32) * (2.0 * math.pi / lon)
     lat_g = lats[:, None].expand(lat, lon)
     lon_g = lons[None, :].expand(lat, lon)
@@ -705,9 +711,37 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
 
     lines: list[str] = [RUNTIME_PREAMBLE]
 
-    # Emit each subgraph class
+    referenced_refs = {
+        str(n.params.get("ref", ""))
+        for n in ir.macro_graph.nodes
+        if n.op in ("Subgraph", "RepeatBlock")
+    }
+    used_cls_names = {
+        "RMSNorm",
+        "GroupNormCL",
+        "LayerScaleAdd",
+        "PatchEmbed",
+        "Unpatchify",
+        "GridToTokens",
+        "TokensToGrid",
+        "CircularConv2d",
+        "GridDownsample",
+        "GridUpsample",
+        "MultiHeadSelfAttention",
+        "SpectralConv2d",
+        "MLP",
+        "GridToMesh",
+        "MeshGraphConv",
+        "MeshToGrid",
+        "ForecastHead",
+    }
+
+    # Emit each referenced subgraph class
     for ref, sg in ir.subgraphs.items():
+        if ref not in referenced_refs:
+            continue
         cls_name = _camel(ref)
+        used_cls_names.add(cls_name)
         order = _topo_order(sg)
         shapes = val.subgraph_node_shapes.get(ref, {})
         incoming: dict[str, list] = defaultdict(list)
@@ -799,7 +833,9 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
     for e in ir.macro_graph.edges:
         macro_incoming[e.target].append(e)
 
-    model_cls = _camel(ir.name) or "AtmosToyModel"
+    model_cls = _camel(ir.name, default="AtmosToyModel")
+    if model_cls in used_cls_names:
+        model_cls = f"{model_cls}Model"
     safe_model_name = ir.name.replace('"""', "'''").replace("\n", " ")
     safe_schema_ver = ir.schema_version.replace('"""', "'''").replace("\n", " ")
     hist_steps = int(dataset.history_steps)
@@ -864,21 +900,24 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
 
     lines.append("")
     lines.append("    def forward(self, x: torch.Tensor, prog_last: torch.Tensor | None = None) -> torch.Tensor:")
+    head_var: str | None = None
+    last_var: str | None = None
     for node in macro_order:
         nid = _safe_ident(node.id)
         preds = macro_incoming.get(node.id, [])
         if node.op == "WeatherInput":
             lines.append(f"        h_{nid}_x = x")
             lines.append(
-                f"        _p_start = (self.history_steps - 1) * self.out_vars"
+                "        _p_start = (self.history_steps - 1) * self.out_vars"
             )
             lines.append(
-                f"        _p_end = self.history_steps * self.out_vars"
+                "        _p_end = self.history_steps * self.out_vars"
             )
             lines.append(
                 f"        h_{nid}_prog_last = prog_last if prog_last is not None else ("
                 f"x[..., _p_start:_p_end] if x.shape[-1] >= _p_end else x[..., :self.out_vars])"
             )
+            last_var = f"h_{nid}_x"
             continue
 
         def _src_expr(edge) -> str:
@@ -898,29 +937,44 @@ def generate_pytorch_code(ir: ModelIR, dataset: DatasetConfig) -> str:
             else:
                 lines.append(f"        for blk in self.{nid}:")
                 lines.append(f"            h_{nid} = blk(h_{nid})")
+            last_var = f"h_{nid}"
         elif node.op == "ForecastHead":
             de = next((e for e in preds if e.target_handle in ("delta", "in")), preds[0] if preds else None)
             be = next((e for e in preds if e.target_handle == "base"), None)
             d_expr = _src_expr(de) if de else "x"
             b_expr = _src_expr(be) if be else "None"
-            lines.append(f"        return self.{nid}({d_expr}, base={b_expr})")
+            lines.append(f"        h_{nid} = self.{nid}({d_expr}, base={b_expr})")
+            head_var = f"h_{nid}"
+            last_var = f"h_{nid}"
         elif node.op == "Concat":
             ae = next((e for e in preds if e.target_handle == "a"), preds[0] if preds else None)
             be = next((e for e in preds if e.target_handle == "b"), preds[1] if len(preds) > 1 else ae)
-            lines.append(f"        _a_{nid}, _b_{nid} = _align_grid_pair({_src_expr(ae)}, {_src_expr(be)})")
+            va = _src_expr(ae) if ae else "x"
+            vb = _src_expr(be) if be else "x"
+            lines.append(f"        _a_{nid}, _b_{nid} = _align_grid_pair({va}, {vb})")
             lines.append(f"        h_{nid} = torch.cat([_a_{nid}, _b_{nid}], dim=-1)")
+            last_var = f"h_{nid}"
         elif node.op == "Add":
             ae = next((e for e in preds if e.target_handle == "a"), preds[0] if preds else None)
             be = next((e for e in preds if e.target_handle == "b"), preds[1] if len(preds) > 1 else ae)
-            lines.append(f"        _a_{nid}, _b_{nid} = _align_grid_pair({_src_expr(ae)}, {_src_expr(be)})")
+            va = _src_expr(ae) if ae else "x"
+            vb = _src_expr(be) if be else "x"
+            lines.append(f"        _a_{nid}, _b_{nid} = _align_grid_pair({va}, {vb})")
             lines.append(f"        h_{nid} = _a_{nid} + _b_{nid}")
+            last_var = f"h_{nid}"
         elif node.op == "LayerScaleAdd":
             ae = next((e for e in preds if e.target_handle == "a"), preds[0] if preds else None)
             be = next((e for e in preds if e.target_handle == "b"), preds[1] if len(preds) > 1 else ae)
-            lines.append(f"        h_{nid} = self.{nid}({_src_expr(ae)}, {_src_expr(be)})")
+            va = _src_expr(ae) if ae else "x"
+            vb = _src_expr(be) if be else "x"
+            lines.append(f"        h_{nid} = self.{nid}({va}, {vb})")
+            last_var = f"h_{nid}"
         else:
             src = _src_expr(preds[0]) if preds else "x"
             lines.append(f"        h_{nid} = self.{nid}({src})")
+            last_var = f"h_{nid}"
+
+    lines.append(f"        return {head_var or last_var or 'x'}")
 
     lines.append("")
     lines.append("")

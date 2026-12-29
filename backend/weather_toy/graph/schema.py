@@ -561,8 +561,9 @@ def _infer_single_op(
 
     if op == "GridDownsample":
         if inp.domain != "Grid":
+            bridge = "Mesh→Grid (MeshToGrid)" if inp.domain == "Mesh" else "Unpatchify または Tokens→Grid"
             errs.append(
-                f"[{scope}:{node.id}] GridDownsample は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+                f"[{scope}:{node.id}] GridDownsample は Grid 入力が必要です（現在: {inp.domain}）。手前に {bridge} を挟んでください。"
             )
             return {}, 0, 0, errs
         scale = max(2, int(p.get("scale", 2)))
@@ -577,8 +578,9 @@ def _infer_single_op(
 
     if op == "GridUpsample":
         if inp.domain != "Grid":
+            bridge = "Mesh→Grid (MeshToGrid)" if inp.domain == "Mesh" else "Unpatchify または Tokens→Grid"
             errs.append(
-                f"[{scope}:{node.id}] GridUpsample は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+                f"[{scope}:{node.id}] GridUpsample は Grid 入力が必要です（現在: {inp.domain}）。手前に {bridge} を挟んでください。"
             )
             return {}, 0, 0, errs
         scale = max(2, int(p.get("scale", 2)))
@@ -630,8 +632,9 @@ def _infer_single_op(
 
     if op == "CircularConv2d":
         if inp.domain != "Grid":
+            bridge = "Mesh→Grid (MeshToGrid)" if inp.domain == "Mesh" else "Unpatchify または Tokens→Grid"
             errs.append(
-                f"[{scope}:{node.id}] CircularConv2d は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+                f"[{scope}:{node.id}] CircularConv2d は Grid 入力が必要です（現在: {inp.domain}）。手前に {bridge} を挟んでください。"
             )
             return {}, 0, 0, errs
         k = max(1, int(p.get("kernel_size", 3)))
@@ -648,8 +651,9 @@ def _infer_single_op(
 
     if op == "SpectralConv2d":
         if inp.domain not in ("Grid", "Spectral"):
+            bridge = "Mesh→Grid (MeshToGrid)" if inp.domain == "Mesh" else "Unpatchify または Tokens→Grid"
             errs.append(
-                f"[{scope}:{node.id}] SpectralConv2d は Grid 入力が必要です（現在: {inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。"
+                f"[{scope}:{node.id}] SpectralConv2d は Grid 入力が必要です（現在: {inp.domain}）。手前に {bridge} を挟んでください。"
             )
             return {}, 0, 0, errs
         h, w = inp.dims[1], inp.dims[2]
@@ -930,6 +934,8 @@ def validate_and_infer(
     sg_node_shapes: dict[str, dict[str, dict[str, TensorShapeInfo]]] = {}
     sg_edge_shapes: dict[str, dict[str, TensorShapeInfo]] = {}
     sg_params: dict[str, int] = {}
+    sg_input_shapes: dict[str, TensorShapeInfo] = {}
+    referenced_refs: set[str] = set()
 
     total_params = 0
     total_flops = 0
@@ -956,6 +962,7 @@ def validate_and_infer(
 
             if node.op in ("Subgraph", "RepeatBlock"):
                 ref = str(node.params.get("ref", ""))
+                referenced_refs.add(ref)
                 sg = ir.subgraphs.get(ref)
                 if sg is None:
                     errors.append(
@@ -964,6 +971,18 @@ def validate_and_infer(
                     macro_node_shapes[node.id] = {}
                     continue
 
+                cur_in_sh = inp_map.get("in")
+                if cur_in_sh is not None:
+                    prev_in_sh = sg_input_shapes.get(ref)
+                    if prev_in_sh is not None and (
+                        prev_in_sh.domain != cur_in_sh.domain or prev_in_sh.dims != cur_in_sh.dims
+                    ):
+                        errors.append(
+                            f"[macro:{node.id}] サブグラフ '{ref}' が異なる入力形状 ({prev_in_sh.label} vs {cur_in_sh.label}) で複数回参照されています。別ブランチにする場合は新規サブグラフを作成してください。"
+                        )
+                    else:
+                        sg_input_shapes[ref] = cur_in_sh
+
                 repeat = max(1, int(node.params.get("repeat", 1))) if node.op == "RepeatBlock" else 1
                 share_weights = bool(node.params.get("share_weights", False))
 
@@ -971,6 +990,15 @@ def validate_and_infer(
                     ref, sg, inp_map, dataset, depth=1
                 )
                 errors.extend(s_errs)
+                if node.op == "RepeatBlock" and repeat >= 2:
+                    sg_in_sh = inp_map.get("in")
+                    sg_out_sh = sg_out.get("out")
+                    if sg_in_sh is not None and sg_out_sh is not None and (
+                        sg_in_sh.domain != sg_out_sh.domain or sg_in_sh.dims != sg_out_sh.dims
+                    ):
+                        errors.append(
+                            f"[macro:{node.id}] RepeatBlock (repeat={repeat}) の内部サブグラフ '{ref}' は入力形状 {sg_in_sh.label} ({sg_in_sh.domain}) と出力形状 {sg_out_sh.label} ({sg_out_sh.domain}) が一致している必要があります（2周目以降で次元不一致になるため）。"
+                        )
                 pad_modes.extend(s_pads)
                 sg_node_shapes[ref] = s_n_sh
                 sg_edge_shapes[ref] = s_e_sh
@@ -1162,6 +1190,8 @@ def validate_and_infer(
         ("macro", n, macro_node_shapes.get(n.id, {})) for n in ir.macro_graph.nodes
     ]
     for sg_ref, sg in ir.subgraphs.items():
+        if sg_ref not in referenced_refs:
+            continue
         for n in sg.nodes:
             all_scoped_nodes.append((sg_ref, n, sg_node_shapes.get(sg_ref, {}).get(n.id, {})))
 

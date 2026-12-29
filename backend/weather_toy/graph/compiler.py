@@ -394,6 +394,7 @@ class CompiledWeatherModel(nn.Module):
     def forward(self, x: torch.Tensor, prog_last: torch.Tensor | None = None) -> torch.Tensor:
         env: dict[tuple[str, str], torch.Tensor] = {}
         last = x
+        head_out: torch.Tensor | None = None
         for node in self.order:
             preds = self.incoming.get(node.id, [])
             if node.op == "WeatherInput":
@@ -425,6 +426,7 @@ class CompiledWeatherModel(nn.Module):
                 delta = env[(d_p[0], d_p[1])]
                 base = env[(b_p[0], b_p[1])] if b_p is not None else None
                 last = self.modules_map[node.id](delta, base=base)
+                head_out = last
                 env[(node.id, "out")] = last
             elif node.op == "Add":
                 a_p = next((p for p in preds if p[2] == "a"), preds[0])
@@ -448,7 +450,7 @@ class CompiledWeatherModel(nn.Module):
                 src = env[(preds[0][0], preds[0][1])]
                 last = self.modules_map[node.id](src)
                 env[(node.id, "out")] = last
-        return last
+        return head_out if head_out is not None else last
 
     def assemble_input(
         self,

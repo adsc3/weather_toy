@@ -96,7 +96,7 @@ export function buildModelFromWizard(opts: NewModelOptions): ModelIR {
         { id: 'enc', op: 'Subgraph', label: 'Encoder: LinearProj', params: { ref: 'encoder_proj' }, ui: { x: 360, y: 80 } },
         { id: 'proc', op: 'RepeatBlock', label: `Processor ×${repeat}`, params: { ref: 'custom_block', repeat, share_weights: false }, ui: { x: 700, y: 80 } },
         { id: 'dec', op: 'Subgraph', label: 'Decoder: HeadProj', params: { ref: 'decoder_proj' }, ui: { x: 1040, y: 80 } },
-        { id: 'head', op: 'ForecastHead', label: 'ForecastHead', params: { mode: opts.headMode }, ui: { x: 1380, y: 80 } },
+        { id: 'head', op: 'ForecastHead', label: 'ForecastHead', params: { mode: opts.headMode === 'residual' ? 'residual_diff_norm' : 'direct' }, ui: { x: 1380, y: 80 } },
       ],
       edges: [
         { id: 'm1', source: 'in_weather', source_handle: 'x', target: 'enc', target_handle: 'in' },
@@ -143,7 +143,7 @@ export function buildModelFromWizard(opts: NewModelOptions): ModelIR {
         nodes: [
           { id: 'in', op: 'Input', label: 'Input', params: {}, ui: { x: 40, y: 120 } },
           { id: 'norm_out', op: 'LayerNorm', label: 'Final Norm', params: { eps: 1e-5 }, ui: { x: 340, y: 120 } },
-          { id: 'proj_out', op: 'CircularConv2d', label: 'Out Proj', params: { out_dim: 0, kernel_size: 1, pad_mode: 'spherical' }, ui: { x: 640, y: 120 } },
+          { id: 'proj_out', op: 'CircularConv2d', label: 'Out Proj', params: { out_dim: dim, kernel_size: 1, pad_mode: 'spherical' }, ui: { x: 640, y: 120 } },
           { id: 'out', op: 'Output', label: 'Output', params: {}, ui: { x: 940, y: 120 } },
         ],
         edges: [

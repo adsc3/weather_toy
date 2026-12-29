@@ -104,8 +104,13 @@ def get_work_dir() -> Path:
 
 
 def _safe_slug(raw: str, fallback: str = "item") -> str:
-    s = re.sub(r"[^a-zA-Z0-9_-]+", "_", raw.strip()).strip("_").lower()
-    return (s[:48] or fallback)
+    stripped = (raw or "").strip()
+    ascii_part = re.sub(r"[^a-zA-Z0-9_-]+", "_", stripped).strip("_").lower()
+    if any(ord(ch) > 127 for ch in stripped):
+        h = hashlib.sha1(stripped.encode("utf-8")).hexdigest()[:6]
+        prefix = (ascii_part[:40] or fallback).rstrip("_")
+        return f"{prefix}_{h}"
+    return (ascii_part[:48] or fallback)
 
 
 def _safe_child_path(root: Path, child: str, label: str = "id") -> Path:

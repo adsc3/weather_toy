@@ -447,12 +447,12 @@ def build_icosahedron_mesh(
 
 
 def grid_unit_xyz(lat: int, lon: int) -> torch.Tensor:
-    """Compute unit-sphere 3D Cartesian coordinates [lat*lon, 3] for an equiangular lat-lon grid."""
+    """Compute unit-sphere 3D Cartesian coordinates [lat*lon, 3] for an equiangular lat-lon grid (N->S matching ERA5Pack)."""
     if lat % 2 == 1:
-        lats = torch.linspace(-0.5 * math.pi, 0.5 * math.pi, lat, dtype=torch.float32)
+        lats = torch.linspace(0.5 * math.pi, -0.5 * math.pi, lat, dtype=torch.float32)
     else:
         step = math.pi / lat
-        lats = torch.linspace(-0.5 * math.pi + 0.5 * step, 0.5 * math.pi - 0.5 * step, lat, dtype=torch.float32)
+        lats = torch.linspace(0.5 * math.pi - 0.5 * step, -0.5 * math.pi + 0.5 * step, lat, dtype=torch.float32)
     lons = torch.arange(lon, dtype=torch.float32) * (2.0 * math.pi / lon)
     lat_g = lats[:, None].expand(lat, lon)
     lon_g = lons[None, :].expand(lat, lon)

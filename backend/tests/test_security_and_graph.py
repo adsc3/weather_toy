@@ -753,6 +753,229 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
             self.assertEqual(dry_dual["output_shape"], [2, 32, 64, 1])
             self.assertEqual(dry_dual["actual_params"], val_dual.total_params)
 
+    def test_japanese_model_slugs_do_not_collide_and_crud_is_idempotent(self) -> None:
+        self.assertEqual(server._safe_slug("tiny_vit"), "tiny_vit")
+        self.assertEqual(server._safe_slug("my-unet-01"), "my-unet-01")
+
+        tmp = tempfile.TemporaryDirectory()
+        prev_work = os.environ.get("WEATHER_TOY_WORK_DIR")
+        os.environ["WEATHER_TOY_WORK_DIR"] = tmp.name
+        try:
+            app = server.create_app()
+            raw = json.loads((PRESETS_DIR / "tiny_unet.json").read_text(encoding="utf-8"))
+            names = ["UNet型", "UNet型改", "自作モデル", "実験モデル"]
+            ids: list[str] = []
+            for name in names:
+                ir = dict(raw, name=name)
+                st, _, body = _asgi_request(app, "POST", "/api/models", json_body={"ir": ir})
+                self.assertEqual(st, 200, body.decode("utf-8", errors="replace"))
+                ids.append(json.loads(body)["id"])
+
+            self.assertEqual(len(set(ids)), len(names), f"Slug collision detected: {ids}")
+
+            st, _, list_body = _asgi_request(app, "GET", "/api/models")
+            self.assertEqual(st, 200)
+            listed = {m["id"]: m for m in json.loads(list_body)}
+            self.assertEqual(set(listed.keys()), set(ids))
+
+            # Idempotent PATCH and DELETE on non-ASCII-derived ID
+            target_id = ids[0]
+            st, _, patch_body = _asgi_request(
+                app,
+                "PATCH",
+                f"/api/models/{target_id}",
+                json_body={"folder": "実験", "description": "updated"},
+            )
+            self.assertEqual(st, 200, patch_body.decode("utf-8", errors="replace"))
+            patched = json.loads(patch_body)
+            self.assertEqual(patched["id"], target_id)
+            self.assertEqual(patched["folder"], "実験")
+            self.assertEqual(patched["ir"]["description"], "updated")
+
+            st, _, del_body = _asgi_request(app, "DELETE", f"/api/models/{target_id}")
+            self.assertEqual(st, 200, del_body.decode("utf-8", errors="replace"))
+            self.assertEqual(json.loads(del_body)["deleted"], target_id)
+
+            _, _, after_body = _asgi_request(app, "GET", "/api/models")
+            remaining_ids = {m["id"] for m in json.loads(after_body)}
+            self.assertEqual(remaining_ids, set(ids[1:]))
+        finally:
+            if prev_work is None:
+                os.environ.pop("WEATHER_TOY_WORK_DIR", None)
+            else:
+                os.environ["WEATHER_TOY_WORK_DIR"] = prev_work
+            tmp.cleanup()
+
+    def test_codegen_non_ascii_digit_names_unwired_ops_and_orphans(self) -> None:
+        ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+        base_raw = json.loads((PRESETS_DIR / "tiny_unet.json").read_text(encoding="utf-8"))
+
+        for model_name in ("モデル1", "1st_unet", "日本語モデル", "stem_block"):
+            ir = ModelIR.model_validate(dict(base_raw, name=model_name))
+            code = generate_pytorch_code(ir, ds)
+            ast.parse(code)
+
+        # Unwired Macro Add / Concat / LayerScaleAdd must not crash codegen
+        unwired_ir = ModelIR(
+            name="unwired-macro-ops",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="lin", op="Linear", params={"out_dim": 16}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "residual_diff_norm"}),
+                    NodeSpec(id="u_add", op="Add"),
+                    NodeSpec(id="u_cat", op="Concat"),
+                    NodeSpec(id="u_lsa", op="LayerScaleAdd", params={"init_value": 0.1}),
+                ],
+                edges=[
+                    EdgeSpec(id="e1", source="in", source_handle="x", target="lin", target_handle="in"),
+                    EdgeSpec(id="e2", source="lin", source_handle="out", target="head", target_handle="delta"),
+                    EdgeSpec(id="e3", source="in", source_handle="prog_last", target="head", target_handle="base"),
+                ],
+            ),
+            subgraphs={},
+        )
+        unwired_code = generate_pytorch_code(unwired_ir, ds)
+        ast.parse(unwired_code)
+
+        # Orphaned subgraph is excluded from generated .py and warnings
+        orphan_ir = ModelIR.model_validate(base_raw)
+        orphan_ir.subgraphs["orphan_vit_sg"] = GraphSpec(
+            domain="Grid",
+            nodes=[
+                NodeSpec(id="oi", op="Input", params={"port": "in"}),
+                NodeSpec(id="op", op="PatchEmbed", params={"patch_size": 1, "embed_dim": 64, "pos_embed": "sin2d"}),
+                NodeSpec(id="oo", op="Output", params={"port": "out"}),
+            ],
+            edges=[
+                EdgeSpec(id="oe1", source="oi", source_handle="out", target="op", target_handle="in"),
+                EdgeSpec(id="oe2", source="op", source_handle="out", target="oo", target_handle="in"),
+            ],
+        )
+        val_orphan = validate_and_infer(orphan_ir, ds)
+        self.assertTrue(val_orphan.valid, val_orphan.errors)
+        self.assertNotIn("VIT_TOKEN_EXPLOSION", {w.code for w in val_orphan.warnings})
+        orphan_code = generate_pytorch_code(orphan_ir, ds)
+        ast.parse(orphan_code)
+        self.assertNotIn("class OrphanVitSg", orphan_code)
+
+        # Generated grid_unit_xyz uses N->S latitude ordering
+        self.assertIn("torch.linspace(0.5 * math.pi, -0.5 * math.pi", orphan_code)
+        self.assertIn("torch.linspace(0.5 * math.pi - 0.5 * step, -0.5 * math.pi + 0.5 * step", orphan_code)
+
+    def test_repeat_block_shape_invariance_and_duplicate_subgraph_ref(self) -> None:
+        ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+
+        # RepeatBlock (repeat=3) with channel-changing subgraph must fail validation
+        rep_ir = ModelIR(
+            name="bad-repeat-shape",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="proc", op="RepeatBlock", params={"ref": "grow_sg", "repeat": 3}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "direct"}),
+                ],
+                edges=[
+                    EdgeSpec(id="e1", source="in", source_handle="x", target="proc", target_handle="in"),
+                    EdgeSpec(id="e2", source="proc", source_handle="out", target="head", target_handle="delta"),
+                ],
+            ),
+            subgraphs={
+                "grow_sg": GraphSpec(
+                    domain="Grid",
+                    nodes=[
+                        NodeSpec(id="i", op="Input", params={"port": "in"}),
+                        NodeSpec(id="l", op="Linear", params={"out_dim": 64}),
+                        NodeSpec(id="o", op="Output", params={"port": "out"}),
+                    ],
+                    edges=[
+                        EdgeSpec(id="s1", source="i", source_handle="out", target="l", target_handle="in"),
+                        EdgeSpec(id="s2", source="l", source_handle="out", target="o", target_handle="in"),
+                    ],
+                )
+            },
+        )
+        val_rep = validate_and_infer(rep_ir, ds)
+        self.assertFalse(val_rep.valid)
+        self.assertTrue(any("RepeatBlock" in err and "一致" in err for err in val_rep.errors), val_rep.errors)
+
+        # Duplicate subgraph ref with mismatched input dimensions must fail validation
+        dup_ir = ModelIR(
+            name="bad-dup-ref",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="s1", op="Subgraph", params={"ref": "shared_sg"}),
+                    NodeSpec(id="s2", op="Subgraph", params={"ref": "shared_sg"}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "direct"}),
+                ],
+                edges=[
+                    EdgeSpec(id="e1", source="in", source_handle="x", target="s1", target_handle="in"),
+                    EdgeSpec(id="e2", source="s1", source_handle="out", target="s2", target_handle="in"),
+                    EdgeSpec(id="e3", source="s2", source_handle="out", target="head", target_handle="delta"),
+                ],
+            ),
+            subgraphs={
+                "shared_sg": GraphSpec(
+                    domain="Grid",
+                    nodes=[
+                        NodeSpec(id="i", op="Input", params={"port": "in"}),
+                        NodeSpec(id="l", op="Linear", params={"out_dim": 32}),
+                        NodeSpec(id="o", op="Output", params={"port": "out"}),
+                    ],
+                    edges=[
+                        EdgeSpec(id="sg1", source="i", source_handle="out", target="l", target_handle="in"),
+                        EdgeSpec(id="sg2", source="l", source_handle="out", target="o", target_handle="in"),
+                    ],
+                )
+            },
+        )
+        val_dup = validate_and_infer(dup_ir, ds)
+        self.assertFalse(val_dup.valid)
+        self.assertTrue(any("異なる入力形状" in err for err in val_dup.errors), val_dup.errors)
+
+    def test_grid_unit_xyz_ns_order_and_dangling_macro_branch_forward(self) -> None:
+        if not server.TORCH_AVAILABLE:
+            self.skipTest("torch not installed")
+        import torch
+        from weather_toy.graph.compiler import compile_model
+        from weather_toy.graph.ops import grid_unit_xyz
+
+        for lat, lon in ((32, 64), (121, 240)):
+            xyz = grid_unit_xyz(lat, lon).view(lat, lon, 3)
+            self.assertGreater(float(xyz[0, 0, 2]), 0.0)
+            self.assertLess(float(xyz[-1, 0, 2]), 0.0)
+
+        ds = DatasetConfig(variables=["Z500"], history_steps=2, resolution="64x32")
+        ir = ModelIR(
+            name="dangling-macro-branch",
+            macro_graph=GraphSpec(
+                nodes=[
+                    NodeSpec(id="in", op="WeatherInput", params={"history_steps": 2, "static": True, "forcing": True}),
+                    NodeSpec(id="p", op="Linear", params={"out_dim": 16}),
+                    NodeSpec(id="head", op="ForecastHead", params={"mode": "residual_diff_norm"}),
+                    NodeSpec(id="dangling", op="Linear", params={"out_dim": 24}),
+                ],
+                edges=[
+                    EdgeSpec(id="e1", source="in", source_handle="x", target="p", target_handle="in"),
+                    EdgeSpec(id="e2", source="p", source_handle="out", target="head", target_handle="delta"),
+                    EdgeSpec(id="e3", source="in", source_handle="prog_last", target="head", target_handle="base"),
+                    EdgeSpec(id="e4", source="in", source_handle="x", target="dangling", target_handle="in"),
+                ],
+            ),
+            subgraphs={},
+        )
+        val = validate_and_infer(ir, ds)
+        self.assertTrue(val.valid, val.errors)
+        code = generate_pytorch_code(ir, ds)
+        ast.parse(code)
+        self.assertIn("return h_head", code)
+
+        model = compile_model(ir, ds)
+        c_in = val.macro_node_shapes["in"]["x"].dims[-1]
+        y = model(torch.randn(2, 32, 64, c_in), torch.randn(2, 32, 64, 1))
+        self.assertEqual(tuple(y.shape), (2, 32, 64, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

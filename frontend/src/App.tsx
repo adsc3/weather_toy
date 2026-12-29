@@ -109,6 +109,26 @@ function loadQuickstartDismissed(): boolean {
   }
 }
 
+function safeLocalModelSlug(raw: string): string {
+  const stripped = raw.trim();
+  const asciiPart = stripped
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  const hasNonAscii = Array.from(stripped).some((ch) => (ch.codePointAt(0) ?? 0) > 127);
+  if (hasNonAscii) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < stripped.length; i += 1) {
+      h ^= stripped.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    const hex = h.toString(16).padStart(8, '0').slice(0, 6);
+    const prefix = (asciiPart.slice(0, 40) || 'custom').replace(/_+$/g, '');
+    return `${prefix}_${hex}`;
+  }
+  return asciiPart.slice(0, 48) || 'custom';
+}
+
 function computeMaxRolloutSteps(trainCfg: TrainConfig): number {
   let maxK = 1;
   for (const s of resolveEffectiveStageSpans(trainCfg)) {
@@ -483,7 +503,7 @@ export function App() {
         return true;
       }
       // Offline localStorage fallback
-      const slug = (modelId || targetIr.name || 'custom').toLowerCase().replace(/[^a-z0-9_-]+/g, '_');
+      const slug = safeLocalModelSlug(modelId || targetIr.name || 'custom');
       setSavedModels((prev) => {
         const prevRec = prev.find((m) => m.id === slug);
         const rec: SavedModelRecord = {

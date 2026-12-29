@@ -172,7 +172,10 @@ function inferOp(
   if (op === 'ForecastHead') {
     const delta = inputs['delta'] ?? inputs['in'];
     if (!delta) return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] delta 入力が未接続です。`] };
-    if (delta.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] ForecastHead は Grid 入力が必要です（現在: ${delta.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
+    if (delta.domain !== 'Grid') {
+      const bridge = delta.domain === 'Mesh' ? 'Mesh→Grid (MeshToGrid)' : 'Unpatchify または Tokens→Grid';
+      return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] ForecastHead は Grid 入力が必要です（現在: ${delta.domain}）。手前に ${bridge} を挟んでください。`] };
+    }
     const mode = String(p.mode ?? 'residual_diff_norm');
     const base = inputs['base'];
     if (mode !== 'direct' && !base) {
@@ -206,7 +209,7 @@ function inferOp(
       return { outs: avail ? { out: avail } : {}, params: 0, flops: 0, errs };
     }
     if (a.domain !== b.domain) {
-      errs.push(`[${scope}:${node.id}] ドメイン不一致 (${a.domain} vs ${b.domain})。PatchEmbed / Grid→Tokens または Unpatchify / Tokens→Grid で型を揃えてください。`);
+      errs.push(`[${scope}:${node.id}] ${op} の入力ドメインが不一致です (${a.domain} vs ${b.domain})。空間変換ノード（PatchEmbed / Grid→Tokens / Grid→Mesh 等）で型を揃えてください。`);
       return { outs: {}, params: 0, flops: 0, errs };
     }
     let alignedSpatial = a.dims.slice(0, -1);
@@ -319,7 +322,10 @@ function inferOp(
       return { outs: { out: fmt('Grid', [1, targetHW[0], targetHW[1], dIn]) }, params: 0, flops: 0, errs };
     }
     case 'GridDownsample': {
-      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridDownsample は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
+      if (inp.domain !== 'Grid') {
+        const bridge = inp.domain === 'Mesh' ? 'Mesh→Grid (MeshToGrid)' : 'Unpatchify または Tokens→Grid';
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridDownsample は Grid 入力が必要です（現在: ${inp.domain}）。手前に ${bridge} を挟んでください。`] };
+      }
       const sc = Math.max(2, Number(p.scale ?? 2));
       const od = Number(p.out_dim ?? dIn);
       const h = Math.ceil(inp.dims[1] / sc);
@@ -327,7 +333,10 @@ function inferOp(
       return { outs: { out: fmt('Grid', [1, h, w, od]) }, params: sc * sc * dIn * od + od, flops: 2 * h * w * sc * sc * dIn * od, errs };
     }
     case 'GridUpsample': {
-      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridUpsample は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
+      if (inp.domain !== 'Grid') {
+        const bridge = inp.domain === 'Mesh' ? 'Mesh→Grid (MeshToGrid)' : 'Unpatchify または Tokens→Grid';
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] GridUpsample は Grid 入力が必要です（現在: ${inp.domain}）。手前に ${bridge} を挟んでください。`] };
+      }
       const sc = Math.max(2, Number(p.scale ?? 2));
       const od = Number(p.out_dim ?? dIn);
       const h = Math.min(inp.dims[1] * sc, latSize);
@@ -364,7 +373,10 @@ function inferOp(
       return { outs: { out: inp }, params: 4 * dIn * dIn + 4 * dIn, flops: 2 * nTok * 4 * dIn * dIn + 4 * nTok * nTok * dIn, errs };
     }
     case 'CircularConv2d': {
-      if (inp.domain !== 'Grid') return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] CircularConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に Unpatchify または Tokens→Grid を挟んでください。`] };
+      if (inp.domain !== 'Grid') {
+        const bridge = inp.domain === 'Mesh' ? 'Mesh→Grid (MeshToGrid)' : 'Unpatchify または Tokens→Grid';
+        return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] CircularConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に ${bridge} を挟んでください。`] };
+      }
       const k = Math.max(1, Number(p.kernel_size ?? 3));
       const depthwise = Boolean(p.depthwise);
       const od = depthwise ? dIn : Number(p.out_dim ?? dIn);
@@ -526,6 +538,8 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
   const sgNodeShapes: Record<string, Record<string, Record<string, TensorShapeInfo>>> = {};
   const sgEdgeShapes: Record<string, Record<string, TensorShapeInfo>> = {};
   const sgParams: Record<string, number> = {};
+  const sgInputShapes = new Map<string, TensorShapeInfo>();
+  const referencedRefs = new Set<string>();
 
   let totalParams = 0;
   let totalFlops = 0;
@@ -554,11 +568,26 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
 
       if (node.op === 'Subgraph' || node.op === 'RepeatBlock') {
         const ref = String(node.params.ref ?? '');
+        referencedRefs.add(ref);
         const sg = ir.subgraphs[ref];
         if (!sg) {
           errors.push(`[macro:${node.id}] サブグラフ '${ref}' が見つかりません。`);
           macroNodeShapes[node.id] = {};
           continue;
+        }
+        const curInSh = inpMap['in'];
+        if (curInSh) {
+          const prevInSh = sgInputShapes.get(ref);
+          if (
+            prevInSh &&
+            (prevInSh.domain !== curInSh.domain || prevInSh.dims.join(',') !== curInSh.dims.join(','))
+          ) {
+            errors.push(
+              `[macro:${node.id}] サブグラフ '${ref}' が異なる入力形状 (${prevInSh.label} vs ${curInSh.label}) で複数回参照されています。別ブランチにする場合は新規サブグラフを作成してください。`
+            );
+          } else {
+            sgInputShapes.set(ref, curInSh);
+          }
         }
         const rep = node.op === 'RepeatBlock' ? Math.max(1, Number(node.params.repeat ?? 1)) : 1;
         const share = Boolean(node.params.share_weights ?? false);
@@ -608,6 +637,19 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
               grad_health: r.errs.length ? 'error' : 'ok',
               note: r.errs.join('; '),
             });
+          }
+        }
+        if (node.op === 'RepeatBlock' && rep >= 2) {
+          const sgInSh = inpMap['in'];
+          const sgOutSh = sgOut.out;
+          if (
+            sgInSh &&
+            sgOutSh &&
+            (sgInSh.domain !== sgOutSh.domain || sgInSh.dims.join(',') !== sgOutSh.dims.join(','))
+          ) {
+            errors.push(
+              `[macro:${node.id}] RepeatBlock (repeat=${rep}) の内部サブグラフ '${ref}' は入力形状 ${sgInSh.label} (${sgInSh.domain}) と出力形状 ${sgOutSh.label} (${sgOutSh.domain}) が一致している必要があります（2周目以降で次元不一致になるため）。`
+            );
           }
         }
         sgNodeShapes[ref] = nShapes;
@@ -729,6 +771,7 @@ export function validateLocal(ir: ModelIR, ds: DatasetConfig, opts?: ValidateLoc
     ...ir.macro_graph.nodes.map((node) => ({ scope: 'macro', node, shapes: macroNodeShapes[node.id] ?? {} })),
   ];
   for (const [sgRef, sg] of Object.entries(ir.subgraphs)) {
+    if (!referencedRefs.has(sgRef)) continue;
     for (const node of sg.nodes) {
       scopedNodes.push({ scope: sgRef, node, shapes: sgNodeShapes[sgRef]?.[node.id] ?? {} });
     }

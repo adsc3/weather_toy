@@ -389,12 +389,28 @@ function ModelEditorInner({
     return { totalFiltered: filtered.length, entries };
   }, [savedModels, modelSearch]);
 
-  const currentGraph: GraphSpec = useMemo(() => {
-    if (activeSubgraph && ir.subgraphs[activeSubgraph]) return ir.subgraphs[activeSubgraph];
-    return ir.macro_graph;
-  }, [activeSubgraph, ir]);
+  const effectiveSubgraph = activeSubgraph && ir.subgraphs[activeSubgraph] ? activeSubgraph : null;
 
-  const graphKey = `${activeSubgraph ?? 'macro'}:${resetEpoch}`;
+  const pruneOrphanSubgraphs = (macro: GraphSpec, subgraphs: Record<string, GraphSpec>): Record<string, GraphSpec> => {
+    const referenced = new Set<string>();
+    for (const n of macro.nodes) {
+      if ((n.op === 'Subgraph' || n.op === 'RepeatBlock') && typeof n.params.ref === 'string' && n.params.ref) {
+        referenced.add(n.params.ref);
+      }
+    }
+    const next: Record<string, GraphSpec> = {};
+    for (const [k, v] of Object.entries(subgraphs)) {
+      if (referenced.has(k)) next[k] = v;
+    }
+    return next;
+  };
+
+  const currentGraph: GraphSpec = useMemo(() => {
+    if (effectiveSubgraph) return ir.subgraphs[effectiveSubgraph];
+    return ir.macro_graph;
+  }, [effectiveSubgraph, ir]);
+
+  const graphKey = `${effectiveSubgraph ?? 'macro'}:${resetEpoch}`;
   const [syncedGraphKey, setSyncedGraphKey] = useState(graphKey);
 
   const handleDrillDown = useCallback((targetRef: string) => {
@@ -409,13 +425,13 @@ function ModelEditorInner({
   const updateCurrentGraph = useCallback(
     (updater: (g: GraphSpec) => GraphSpec, options?: { layoutOnly?: boolean }) => {
       const latest = irRef.current;
-      if (activeSubgraph && latest.subgraphs[activeSubgraph]) {
+      if (effectiveSubgraph && latest.subgraphs[effectiveSubgraph]) {
         onChangeIR(
           {
             ...latest,
             subgraphs: {
               ...latest.subgraphs,
-              [activeSubgraph]: updater(latest.subgraphs[activeSubgraph]),
+              [effectiveSubgraph]: updater(latest.subgraphs[effectiveSubgraph]),
             },
           },
           options
@@ -430,7 +446,7 @@ function ModelEditorInner({
         );
       }
     },
-    [activeSubgraph, onChangeIR]
+    [effectiveSubgraph, onChangeIR]
   );
 
   const flash = (msg: string) => {
@@ -442,12 +458,12 @@ function ModelEditorInner({
   // `measured` dimensions, `dragging` state, and object identity stay intact across
   // drags, zooms, selections, and async validation updates (preventing unmount/visibility flicker).
   const [rfNodes, setRfNodes] = useState<Node<AtmosFlowNodeData>[]>(() => {
-    const scope = activeSubgraph ?? 'macro';
-    const nodeShapes = activeSubgraph
-      ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
+    const scope = effectiveSubgraph ?? 'macro';
+    const nodeShapes = effectiveSubgraph
+      ? validation.subgraph_node_shapes[effectiveSubgraph] ?? {}
       : validation.macro_node_shapes;
-    const edgeShapes = activeSubgraph
-      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+    const edgeShapes = effectiveSubgraph
+      ? validation.subgraph_edge_shapes[effectiveSubgraph] ?? {}
       : validation.macro_edge_shapes;
     return currentGraph.nodes.map((n) => ({
       id: n.id,
@@ -460,20 +476,20 @@ function ModelEditorInner({
   });
 
   const [rfEdges, setRfEdges] = useState<Edge[]>(() => {
-    const edgeShapes = activeSubgraph
-      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+    const edgeShapes = effectiveSubgraph
+      ? validation.subgraph_edge_shapes[effectiveSubgraph] ?? {}
       : validation.macro_edge_shapes;
     return currentGraph.edges.map((e) => buildRfEdge(e, edgeShapes, false));
   });
 
   // Synchronously reset nodes/edges when switching preset or drilling into a subgraph
   if (syncedGraphKey !== graphKey) {
-    const scope = activeSubgraph ?? 'macro';
-    const nodeShapes = activeSubgraph
-      ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
+    const scope = effectiveSubgraph ?? 'macro';
+    const nodeShapes = effectiveSubgraph
+      ? validation.subgraph_node_shapes[effectiveSubgraph] ?? {}
       : validation.macro_node_shapes;
-    const edgeShapes = activeSubgraph
-      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+    const edgeShapes = effectiveSubgraph
+      ? validation.subgraph_edge_shapes[effectiveSubgraph] ?? {}
       : validation.macro_edge_shapes;
     setSyncedGraphKey(graphKey);
     setRfNodes(
@@ -491,12 +507,12 @@ function ModelEditorInner({
 
   // Merge IR / validation updates into rfNodes WITHOUT wiping `measured` or unchanged references
   useEffect(() => {
-    const scope = activeSubgraph ?? 'macro';
-    const nodeShapes = activeSubgraph
-      ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
+    const scope = effectiveSubgraph ?? 'macro';
+    const nodeShapes = effectiveSubgraph
+      ? validation.subgraph_node_shapes[effectiveSubgraph] ?? {}
       : validation.macro_node_shapes;
-    const edgeShapes = activeSubgraph
-      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+    const edgeShapes = effectiveSubgraph
+      ? validation.subgraph_edge_shapes[effectiveSubgraph] ?? {}
       : validation.macro_edge_shapes;
 
     setRfNodes((prev) => {
@@ -541,12 +557,12 @@ function ModelEditorInner({
       });
       return changed ? next : prev;
     });
-  }, [activeSubgraph, currentGraph.edges, currentGraph.nodes, graphKey, handleDrillDown, selectedNodeId, validation]);
+  }, [effectiveSubgraph, currentGraph.edges, currentGraph.nodes, graphKey, handleDrillDown, selectedNodeId, validation]);
 
   // Merge IR / validation edge updates into rfEdges while preserving selection & references
   useEffect(() => {
-    const edgeShapes = activeSubgraph
-      ? validation.subgraph_edge_shapes[activeSubgraph] ?? {}
+    const edgeShapes = effectiveSubgraph
+      ? validation.subgraph_edge_shapes[effectiveSubgraph] ?? {}
       : validation.macro_edge_shapes;
 
     setRfEdges((prev) => {
@@ -580,7 +596,7 @@ function ModelEditorInner({
       });
       return changed ? next : prev;
     });
-  }, [activeSubgraph, currentGraph.edges, graphKey, selectedEdgeId, validation]);
+  }, [effectiveSubgraph, currentGraph.edges, graphKey, selectedEdgeId, validation]);
 
   const onNodesChange: OnNodesChange<Node<AtmosFlowNodeData>> = useCallback(
     (changes) => {
@@ -618,14 +634,28 @@ function ModelEditorInner({
       }
 
       if (removedIds.size > 0) {
-        updateCurrentGraph((g) => ({
-          ...g,
-          nodes: g.nodes.filter((n) => !removedIds.has(n.id)),
-          edges: g.edges.filter((e) => !removedIds.has(e.source) && !removedIds.has(e.target)),
-        }));
+        const latest = irRef.current;
+        if (!effectiveSubgraph) {
+          const nextMacro: GraphSpec = {
+            ...latest.macro_graph,
+            nodes: latest.macro_graph.nodes.filter((n) => !removedIds.has(n.id)),
+            edges: latest.macro_graph.edges.filter((e) => !removedIds.has(e.source) && !removedIds.has(e.target)),
+          };
+          onChangeIR({
+            ...latest,
+            macro_graph: nextMacro,
+            subgraphs: pruneOrphanSubgraphs(nextMacro, latest.subgraphs),
+          });
+        } else {
+          updateCurrentGraph((g) => ({
+            ...g,
+            nodes: g.nodes.filter((n) => !removedIds.has(n.id)),
+            edges: g.edges.filter((e) => !removedIds.has(e.source) && !removedIds.has(e.target)),
+          }));
+        }
       }
     },
-    [currentGraph.nodes, updateCurrentGraph]
+    [currentGraph.nodes, effectiveSubgraph, onChangeIR, updateCurrentGraph]
   );
 
   const onNodeDragStop: OnNodeDrag<Node<AtmosFlowNodeData>> = useCallback(
@@ -781,7 +811,7 @@ function ModelEditorInner({
       op,
       label: meta.shortLabel,
       params: { ...meta.defaultParams },
-      ui: { x: Math.min(maxX, 640), y: 270 },
+      ui: { x: Math.min(maxX, 640) + (seq % 4) * 32, y: 270 + (seq % 3) * 28 },
     };
     updateCurrentGraph((g) => ({ ...g, nodes: [...g.nodes, newNode] }));
     setSelectedNodeId(id);
@@ -804,11 +834,25 @@ function ModelEditorInner({
         flash('入出力ポートノードは削除できません。');
         return;
       }
-      updateCurrentGraph((g) => ({
-        ...g,
-        nodes: g.nodes.filter((n) => n.id !== selectedNode.id),
-        edges: g.edges.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id),
-      }));
+      if (!effectiveSubgraph) {
+        const latest = irRef.current;
+        const nextMacro: GraphSpec = {
+          ...latest.macro_graph,
+          nodes: latest.macro_graph.nodes.filter((n) => n.id !== selectedNode.id),
+          edges: latest.macro_graph.edges.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id),
+        };
+        onChangeIR({
+          ...latest,
+          macro_graph: nextMacro,
+          subgraphs: pruneOrphanSubgraphs(nextMacro, latest.subgraphs),
+        });
+      } else {
+        updateCurrentGraph((g) => ({
+          ...g,
+          nodes: g.nodes.filter((n) => n.id !== selectedNode.id),
+          edges: g.edges.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id),
+        }));
+      }
       setSelectedNodeId(null);
     } else if (selectedEdge) {
       updateCurrentGraph((g) => ({
@@ -870,7 +914,7 @@ function ModelEditorInner({
   };
 
   const handleToggleLN = () => {
-    if (!activeSubgraph) {
+    if (!effectiveSubgraph) {
       // Find first RepeatBlock subgraph and toggle it
       const rb = ir.macro_graph.nodes.find((n) => n.op === 'RepeatBlock');
       const ref = rb ? String(rb.params.ref ?? '') : Object.keys(ir.subgraphs)[0];
@@ -885,7 +929,7 @@ function ModelEditorInner({
     const res = togglePrePostLN(currentGraph);
     if (res.switchedTo) {
       updateCurrentGraph(() => res.graph);
-      flash(`${activeSubgraph} を ${res.switchedTo === 'post' ? 'Post-LN' : 'Pre-LN'} に切り替えました。`);
+      flash(`${effectiveSubgraph} を ${res.switchedTo === 'post' ? 'Post-LN' : 'Pre-LN'} に切り替えました。`);
     } else {
       flash('このブロックには自動切替できる Norm + Mixer + Add パターンがありません。');
     }
@@ -1110,7 +1154,7 @@ function ModelEditorInner({
     };
 
     const newNodeId = `branch_${idx}`;
-    if (selectedEdge && !activeSubgraph) {
+    if (selectedEdge && !effectiveSubgraph) {
       const srcNode = ir.macro_graph.nodes.find((n) => n.id === selectedEdge.source);
       const tgtNode = ir.macro_graph.nodes.find((n) => n.id === selectedEdge.target);
       const srcX = srcNode?.ui.x ?? 100;
@@ -1517,14 +1561,14 @@ function ModelEditorInner({
           (() => {
             // Infer the active subgraph's input spatial domain (Grid, Tokens, or Mesh) for gentle palette guidance
             let activeSubgraphDomain: 'Grid' | 'Tokens' | 'Mesh' | null = null;
-            if (activeSubgraph) {
-              const sgShapes = validation.subgraph_node_shapes[activeSubgraph] ?? {};
-              const inpNode = ir.subgraphs[activeSubgraph]?.nodes.find((n) => n.op === 'Input');
+            if (effectiveSubgraph) {
+              const sgShapes = validation.subgraph_node_shapes[effectiveSubgraph] ?? {};
+              const inpNode = ir.subgraphs[effectiveSubgraph]?.nodes.find((n) => n.op === 'Input');
               const inpDom = inpNode ? sgShapes[inpNode.id]?.out?.domain : undefined;
               if (inpDom === 'Grid' || inpDom === 'Tokens' || inpDom === 'Mesh') {
                 activeSubgraphDomain = inpDom;
               } else {
-                const declared = ir.subgraphs[activeSubgraph]?.domain;
+                const declared = ir.subgraphs[effectiveSubgraph]?.domain;
                 if (declared === 'Grid' || declared === 'Tokens' || declared === 'Mesh') {
                   activeSubgraphDomain = declared;
                 }
@@ -1534,23 +1578,23 @@ function ModelEditorInner({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0, overflowY: 'auto' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
                   <h2 className="section-title">ノードパレット</h2>
-                  {activeSubgraph ? (
+                  {effectiveSubgraph ? (
                     activeSubgraphDomain ? (
                       <span
                         className={`domain-chip domain-${activeSubgraphDomain}`}
-                        title={`現在開いているサブグラフ '${activeSubgraph}' の入力型`}
+                        title={`現在開いているサブグラフ '${effectiveSubgraph}' の入力型`}
                       >
                         <span className={`domain-glyph domain-glyph-${activeSubgraphDomain}`} />
                         {activeSubgraphDomain} 領域
                       </span>
                     ) : (
-                      <span style={{ fontSize: 10, color: 'var(--ink-muted)' }}>{activeSubgraph}</span>
+                      <span style={{ fontSize: 10, color: 'var(--ink-muted)' }}>{effectiveSubgraph}</span>
                     )
                   ) : (
                     <span style={{ fontSize: 10, color: 'var(--ink-muted)' }}>Macro レベル</span>
                   )}
                 </div>
-                {!activeSubgraph && (
+                {!effectiveSubgraph && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                     <button
                       id="btn-add-macro-block"
@@ -1703,7 +1747,7 @@ function ModelEditorInner({
       <main className="editor-center">
         <div className="editor-toolbar">
           <div className="breadcrumb">
-            {activeSubgraph && (
+            {effectiveSubgraph && (
               <button
                 id="btn-back-macro"
                 type="button"
@@ -1720,7 +1764,7 @@ function ModelEditorInner({
             )}
             <button
               type="button"
-              className={`crumb-btn ${!activeSubgraph ? 'active' : ''}`}
+              className={`crumb-btn ${!effectiveSubgraph ? 'active' : ''}`}
               onClick={() => {
                 setActiveSubgraph(null);
                 setSelectedNodeId(null);
@@ -1728,11 +1772,11 @@ function ModelEditorInner({
             >
               Macro EPD
             </button>
-            {activeSubgraph && (
+            {effectiveSubgraph && (
               <>
                 <ChevronRight size={13} style={{ color: 'var(--ink-muted)' }} />
                 <button type="button" className="crumb-btn active">
-                  {activeSubgraph}
+                  {effectiveSubgraph}
                 </button>
               </>
             )}
@@ -1953,7 +1997,7 @@ function ModelEditorInner({
                     <span>共通</span>
                   </span>
                   <span style={{ color: 'var(--ink-muted)', fontSize: 10.5 }}>
-                    {activeSubgraph ? '· ドラッグ配線 / Delete切断' : '· Wクリックで内部編集 · ドラッグ配線 / Delete切断'}
+                    {effectiveSubgraph ? '· ドラッグ配線 / Delete切断' : '· Wクリックで内部編集 · ドラッグ配線 / Delete切断'}
                   </span>
                 </div>
                 <button
@@ -1993,8 +2037,8 @@ function ModelEditorInner({
 
               {(() => {
                 const { inDomain, outDomain } = getOpDomains(selectedNode.op);
-                const nodeShapes = activeSubgraph
-                  ? validation.subgraph_node_shapes[activeSubgraph] ?? {}
+                const nodeShapes = effectiveSubgraph
+                  ? validation.subgraph_node_shapes[effectiveSubgraph] ?? {}
                   : validation.macro_node_shapes;
                 const shMap = nodeShapes[selectedNode.id] ?? {};
                 const outSh = shMap.out ?? shMap.x ?? Object.values(shMap)[0];
