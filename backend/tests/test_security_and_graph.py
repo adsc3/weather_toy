@@ -506,41 +506,41 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
         self.assertTrue(val_64.valid, val_64.errors)
         self.assertEqual(val_64.ln_style, "pre")
         self.assertEqual(val_64.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].domain, "Mesh")
-        self.assertEqual(val_64.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].dims, [1, 162, 128])
-        self.assertEqual(val_64.subgraph_node_shapes["gnn_block"]["mpnn"]["out"].dims, [1, 162, 128])
+        self.assertEqual(val_64.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].dims, [1, 642, 96])
+        self.assertEqual(val_64.subgraph_node_shapes["gnn_block"]["mpnn"]["out"].dims, [1, 642, 96])
         self.assertEqual(val_64.subgraph_node_shapes["mesh_decoder"]["m2g"]["out"].domain, "Grid")
         self.assertEqual(val_64.subgraph_node_shapes["mesh_decoder"]["m2g"]["out"].dims, [1, 32, 64, 64])
 
-        # Multi-Mesh has more FLOPs than single-level mesh
-        single_ir = gnn_ir.model_copy(deep=True)
-        for n in single_ir.subgraphs["gnn_block"].nodes:
+        # Multi-Mesh has more FLOPs than single-level mesh (preset defaults to multimesh=False)
+        mm_ir = gnn_ir.model_copy(deep=True)
+        for n in mm_ir.subgraphs["gnn_block"].nodes:
             if n.op == "MeshGraphConv":
-                n.params["multimesh"] = False
-        val_single = validate_and_infer(single_ir, ds_64)
-        self.assertTrue(val_single.valid, val_single.errors)
-        self.assertGreater(val_64.flops_per_sample, val_single.flops_per_sample)
+                n.params["multimesh"] = True
+        val_mm = validate_and_infer(mm_ir, ds_64)
+        self.assertTrue(val_mm.valid, val_mm.errors)
+        self.assertGreater(val_mm.flops_per_sample, val_64.flops_per_sample)
 
-        # Level 3 (642 vertices) and odd-lat 240x121 resolution
+        # Level 2 copy on 240x121 recommends L3; default Level 3 preset does not
         ds_240 = DatasetConfig(variables=["Z500"], history_steps=2, resolution="240x121")
-        val_240_l2 = validate_and_infer(gnn_ir, ds_240)
+        l2_ir = gnn_ir.model_copy(deep=True)
+        for n in l2_ir.subgraphs["mesh_encoder"].nodes:
+            if n.op == "GridToMesh":
+                n.params["mesh_level"] = 2
+        val_240_l2 = validate_and_infer(l2_ir, ds_240)
         self.assertTrue(val_240_l2.valid, val_240_l2.errors)
         self.assertIn("GNN_MESH_LEVEL_RECOMMEND", {w.code for w in val_240_l2.warnings})
         self.assertEqual(val_240_l2.subgraph_node_shapes["mesh_decoder"]["m2g"]["out"].dims, [1, 121, 240, 64])
 
-        l3_ir = gnn_ir.model_copy(deep=True)
-        for n in l3_ir.subgraphs["mesh_encoder"].nodes:
-            if n.op == "GridToMesh":
-                n.params["mesh_level"] = 3
-        val_240_l3 = validate_and_infer(l3_ir, ds_240)
+        val_240_l3 = validate_and_infer(gnn_ir, ds_240)
         self.assertTrue(val_240_l3.valid, val_240_l3.errors)
-        self.assertEqual(val_240_l3.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].dims, [1, 642, 128])
+        self.assertEqual(val_240_l3.subgraph_node_shapes["mesh_encoder"]["g2m"]["out"].dims, [1, 642, 96])
         self.assertNotIn("GNN_MESH_LEVEL_RECOMMEND", {w.code for w in val_240_l3.warnings})
 
         # Domain guard: connecting Grid directly to MeshGraphConv must fail validation
         bad_ir = gnn_ir.model_copy(deep=True)
         bad_ir.subgraphs["mesh_encoder"].nodes = [
             NodeSpec(id="min", op="Input", params={"port": "in"}),
-            NodeSpec(id="lin", op="Linear", params={"out_dim": 128}),
+            NodeSpec(id="lin", op="Linear", params={"out_dim": 96}),
             NodeSpec(id="mout", op="Output", params={"port": "out"}),
         ]
         bad_ir.subgraphs["mesh_encoder"].edges = [
@@ -556,9 +556,10 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
         ast.parse(code)
         self.assertIn("class GNN(nn.Module):", code)
         self.assertIn("def build_icosahedron_mesh(", code)
+        self.assertIn("def local_tangent_edge_attr(", code)
         self.assertIn("GridToMesh(", code)
-        self.assertIn("MeshGraphConv(128, mesh_level=2, multimesh=True, aggr='mean')", code)
-        self.assertIn("MeshToGrid(128, 64, mesh_level=2, k_neighbors=3, lat=32, lon=64)", code)
+        self.assertIn("MeshGraphConv(96, mesh_level=3, multimesh=False, aggr='mean')", code)
+        self.assertIn("MeshToGrid(96, 64, mesh_level=3, k_neighbors=3, lat=32, lon=64)", code)
 
         # If PyTorch is installed, compile & run real forward + backward + exact param count check
         if server.TORCH_AVAILABLE:
@@ -571,7 +572,7 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
             self.assertEqual(dry["output_shape"], [2, 32, 64, 1])
             self.assertEqual(dry["actual_params"], val_64.total_params)
 
-            model_240 = compile_model(l3_ir, ds_240)
+            model_240 = compile_model(gnn_ir, ds_240)
             c_in = val_240_l3.macro_node_shapes["in"]["x"].dims[-1]
             y_240 = model_240(torch.randn(1, 121, 240, c_in), torch.randn(1, 121, 240, 1))
             self.assertEqual(tuple(y_240.shape), (1, 121, 240, 1))
@@ -975,6 +976,83 @@ class TestGraphCodegenEdgeCases(unittest.TestCase):
         c_in = val.macro_node_shapes["in"]["x"].dims[-1]
         y = model(torch.randn(2, 32, 64, c_in), torch.randn(2, 32, 64, 1))
         self.assertEqual(tuple(y.shape), (2, 32, 64, 1))
+
+    def test_all_presets_validate_match_params_codegen_exec_and_enu_equivariance(self) -> None:
+        """All 4 presets validate across 3 resolutions, match exact params, execute generated code, and ENU features are lon-equivariant."""
+        import math
+
+        presets = server.load_presets()
+        self.assertGreaterEqual(len(presets), 4)
+        ds_default = DatasetConfig()
+        self.assertEqual(ds_default.variables, ["Z500", "T850", "U500", "V500", "MSLP"])
+        self.assertEqual((ds_default.start_year, ds_default.end_year, ds_default.train_end_year, ds_default.val_year), (2015, 2020, 2018, 2019))
+
+        for ir in presets[:4]:
+            for res in ("64x32", "128x64", "240x121"):
+                ds = DatasetConfig(resolution=res)
+                val = validate_and_infer(ir, ds, batch_size=32, max_rollout_steps=4, vram_budget_gb=12.0)
+                self.assertTrue(val.valid, f"{ir.name}@{res} invalid: {val.errors}")
+                if res == "64x32":
+                    self.assertNotIn(
+                        "VRAM_ROLLOUT_IMPOSSIBLE",
+                        {w.code for w in val.warnings},
+                        f"{ir.name}@64x32 triggered VRAM_ROLLOUT_IMPOSSIBLE: {val.warnings}",
+                    )
+
+        if not server.TORCH_AVAILABLE:
+            return
+
+        import torch
+        from weather_toy.graph.compiler import real_dry_run
+        from weather_toy.graph.ops import local_tangent_edge_attr
+
+        # ENU longitudinal equivariance under arbitrary rotations around Z-axis
+        base_dst = torch.tensor([[math.cos(0.6), 0.0, math.sin(0.6)]], dtype=torch.float32)
+        base_src = torch.tensor([[math.cos(0.65) * math.cos(0.12), math.cos(0.65) * math.sin(0.12), math.sin(0.65)]], dtype=torch.float32)
+        ref_e, ref_d = local_tangent_edge_attr(base_src, base_dst)
+        for deg in (37.0, 90.0, 180.0, 273.5):
+            rad = math.radians(deg)
+            c, s = math.cos(rad), math.sin(rad)
+            rz = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+            rot_e, rot_d = local_tangent_edge_attr(base_src @ rz.T, base_dst @ rz.T)
+            self.assertTrue(torch.allclose(ref_e, rot_e, atol=1e-5), f"ENU mismatch at {deg} deg: {ref_e} vs {rot_e}")
+            self.assertTrue(torch.allclose(ref_d, rot_d, atol=1e-5))
+
+        # Exact param match + standalone generated code exec/forward/backward for all 4 presets
+        ds_64 = DatasetConfig(resolution="64x32")
+        c_prog = len(ds_64.variables)
+        expected_c_in = c_prog * ds_64.history_steps + ds_64.static_channel_count() + ds_64.forcing_channel_count()
+        for ir in presets[:4]:
+            val = validate_and_infer(ir, ds_64, batch_size=32, max_rollout_steps=4, vram_budget_gb=12.0)
+            dry = real_dry_run(ir, ds_64)
+            self.assertTrue(dry["torch_verified"])
+            self.assertFalse(dry["has_nan"], f"NaN in {ir.name}")
+            self.assertEqual(dry["output_shape"], [2, 32, 64, c_prog])
+            self.assertEqual(
+                dry["actual_params"],
+                val.total_params,
+                f"Param mismatch for {ir.name}: actual={dry['actual_params']} vs schema={val.total_params}",
+            )
+
+            code = generate_pytorch_code(ir, ds_64)
+            ast.parse(code)
+            ns: dict[str, Any] = {}
+            exec(compile(code, f"codegen_{ir.name}.py", "exec"), ns)
+            # Identify the generated top-level model class matching the snippet at EOF
+            top_cls = None
+            for line in reversed(code.splitlines()):
+                if line.startswith("class ") and "(nn.Module):" in line:
+                    cls_name = line.split()[1].split("(")[0]
+                    top_cls = ns[cls_name]
+                    break
+            self.assertIsNotNone(top_cls, f"No top-level class found for {ir.name}")
+            gen_model = top_cls()
+            x = torch.randn(2, 32, 64, expected_c_in)
+            base = torch.randn(2, 32, 64, c_prog)
+            y = gen_model(x, prog_last=base)
+            self.assertEqual(tuple(y.shape), (2, 32, 64, c_prog), f"Codegen shape mismatch for {ir.name}")
+            self.assertFalse(bool(torch.isnan(y).any().item()), f"Codegen NaN for {ir.name}")
+            y.pow(2).mean().backward()
 
 
 if __name__ == "__main__":

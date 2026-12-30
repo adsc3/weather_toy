@@ -72,29 +72,29 @@ const STARTER_PACKS: Array<{
   cfg: Partial<DatasetConfig>;
 }> = [
   {
-    id: 'quick-real-z500',
-    title: 'Z500 クイック (2018–2020)',
-    desc: '約20秒で取得・CPUでもすぐ学習できる最小パック',
-    badge: '~45 MB',
-    cfg: { variables: ['Z500'], start_year: 2018, end_year: 2020, step_hours: 6, history_steps: 2, train_end_year: 2018, val_year: 2019 },
-  },
-  {
-    id: 'starter-z500',
-    title: 'Z500 スターター (10年)',
-    desc: '単一変数・RAM全展開・学習精度と速度のバランス良',
-    badge: '~125 MB',
-    cfg: { variables: ['Z500'], start_year: 2010, end_year: 2020, step_hours: 6, history_steps: 2, train_end_year: 2017, val_year: 2018 },
-  },
-  {
     id: 'std-5var',
     title: '主要5変数 標準 (2015–2020)',
-    desc: 'Z500/T850/U500/V500/MSLP・傾圧発達を再現',
+    desc: '推奨デフォルト・移流と傾圧発達を再現し全4モデルで高精度',
     badge: '~340 MB',
     cfg: { variables: ['Z500', 'T850', 'U500', 'V500', 'MSLP'], start_year: 2015, end_year: 2020, step_hours: 6, history_steps: 2, train_end_year: 2018, val_year: 2019 },
   },
   {
+    id: 'starter-z500-4y',
+    title: 'Z500 軽量 (2015–2020)',
+    desc: '単一変数4年学習・短時間DLで試せる軽量パック',
+    badge: '~75 MB',
+    cfg: { variables: ['Z500'], start_year: 2015, end_year: 2020, step_hours: 6, history_steps: 2, train_end_year: 2018, val_year: 2019 },
+  },
+  {
+    id: 'std-5var-10y',
+    title: '主要5変数 長期 (2010–2020)',
+    desc: '8年学習・さらに高精度な比較実験向け（GPU推奨）',
+    badge: '~620 MB',
+    cfg: { variables: ['Z500', 'T850', 'U500', 'V500', 'MSLP'], start_year: 2010, end_year: 2020, step_hours: 6, history_steps: 2, train_end_year: 2017, val_year: 2018 },
+  },
+  {
     id: 'long-z500',
-    title: 'Z500 長期 (40年)',
+    title: 'Z500 長期 (1980–2020)',
     desc: '多様な冬期・ブロッキング事例（GPU推奨）',
     badge: '~450 MB',
     cfg: { variables: ['Z500'], start_year: 1980, end_year: 2020, step_hours: 6, history_steps: 2, train_end_year: 2017, val_year: 2018 },

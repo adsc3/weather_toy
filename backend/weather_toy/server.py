@@ -299,7 +299,7 @@ class RolloutStage(BaseModel):
 class TrainConfig(BaseModel):
     epochs: int = 12
     batch_size: int = 32
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-3
     lr_schedule: LRScheduleConfig | None = None
     weight_decay: float = 1e-4
     grad_clip: float = 1.0

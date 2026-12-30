@@ -49,9 +49,9 @@ import {
 import { resolveEffectiveStageSpans, resolveLRScheduleConfig } from './engine/lrSchedule';
 
 const DEFAULT_DATASET: DatasetConfig = {
-  variables: ['Z500'],
+  variables: ['Z500', 'T850', 'U500', 'V500', 'MSLP'],
   resolution: '64x32',
-  start_year: 2018,
+  start_year: 2015,
   end_year: 2020,
   step_hours: 6,
   history_steps: 2,
@@ -64,19 +64,23 @@ const DEFAULT_DATASET: DatasetConfig = {
 };
 
 const DEFAULT_TRAIN_CONFIG: TrainConfig = {
-  epochs: 8,
+  epochs: 12,
   batch_size: 16,
   learning_rate: 0.001,
-  lr_schedule: { ...DEFAULT_LR_SCHEDULE_CONFIG },
+  lr_schedule: {
+    ...DEFAULT_LR_SCHEDULE_CONFIG,
+    warmup_epochs: 1,
+    use_stage_lr_scales: true,
+  },
   weight_decay: 1e-4,
   grad_clip: 1.0,
   loss_type: 'composite',
   loss_config: { ...DEFAULT_LOSS_CONFIG },
   rollout_curriculum: true,
   rollout_schedule: [
-    { steps: 1, epochs: 4 },
-    { steps: 2, epochs: 2 },
-    { steps: 4, epochs: 2 },
+    { steps: 1, epochs: 6, lr_scale: 1.0 },
+    { steps: 2, epochs: 3, lr_scale: 0.5 },
+    { steps: 4, epochs: 3, lr_scale: 0.25 },
   ],
   seed: 42,
   device: 'auto',
@@ -322,7 +326,7 @@ export function App() {
       if (!alive) return;
       setHealth(h);
       if (h.device?.startsWith('cuda')) {
-        setTrainCfg((prev) => (prev.batch_size === 16 ? { ...prev, batch_size: 64 } : prev));
+        setTrainCfg((prev) => (prev.batch_size === 16 ? { ...prev, batch_size: 32 } : prev));
       }
       if (h.online) {
         const [remotePresets, packs, runs, models, losses, activeFetches, inv] = await Promise.all([

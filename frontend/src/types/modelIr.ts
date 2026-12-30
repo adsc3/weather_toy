@@ -140,22 +140,24 @@ export interface DatasetConfig {
   history_steps: 1 | 2;
   use_static: boolean;
   use_forcing: boolean;
-  static_features?: StaticFeatureKey[];
-  forcing_features?: ForcingFeatureKey[];
+  static_features?: StaticFeatureKey[] | null;
+  forcing_features?: ForcingFeatureKey[] | null;
   train_end_year: number;
   val_year: number;
 }
 
 export function resolveStaticFeatures(ds: DatasetConfig): StaticFeatureKey[] {
-  if (ds.static_features !== undefined) {
-    return STATIC_FEATURE_OPTIONS.map((o) => o.key).filter((k) => ds.static_features!.includes(k));
+  const feats = ds.static_features;
+  if (Array.isArray(feats)) {
+    return STATIC_FEATURE_OPTIONS.map((o) => o.key).filter((k) => feats.includes(k));
   }
   return ds.use_static ? STATIC_FEATURE_OPTIONS.map((o) => o.key) : [];
 }
 
 export function resolveForcingFeatures(ds: DatasetConfig): ForcingFeatureKey[] {
-  if (ds.forcing_features !== undefined) {
-    return FORCING_FEATURE_OPTIONS.map((o) => o.key).filter((k) => ds.forcing_features!.includes(k));
+  const feats = ds.forcing_features;
+  if (Array.isArray(feats)) {
+    return FORCING_FEATURE_OPTIONS.map((o) => o.key).filter((k) => feats.includes(k));
   }
   return ds.use_forcing ? ['doy_sincos', 'hour_sincos'] : [];
 }
@@ -524,9 +526,9 @@ export function defaultRolloutSchedule(totalEpochs = 12): RolloutStage[] {
   const e2 = Math.max(1, Math.floor(n * 0.82) - e1);
   const e3 = Math.max(1, n - e1 - e2);
   return [
-    { steps: 1, epochs: e1 },
-    { steps: 2, epochs: e2 },
-    { steps: 4, epochs: e3 },
+    { steps: 1, epochs: e1, lr_scale: 1.0 },
+    { steps: 2, epochs: e2, lr_scale: 0.5 },
+    { steps: 4, epochs: e3, lr_scale: 0.25 },
   ];
 }
 

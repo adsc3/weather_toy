@@ -289,7 +289,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     outDomain: 'Mesh',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
-    defaultParams: { mesh_level: 2, embed_dim: 128, k_neighbors: 3 },
+    defaultParams: { mesh_level: 3, embed_dim: 96, k_neighbors: 3 },
     paramFields: [
       {
         key: 'mesh_level',
@@ -297,8 +297,8 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
         type: 'select',
         options: [
           { value: 1, label: 'Level 1（42 頂点・超軽量）' },
-          { value: 2, label: 'Level 2（162 頂点・64×32 推奨）' },
-          { value: 3, label: 'Level 3（642 頂点・高解像度向け）' },
+          { value: 2, label: 'Level 2（162 頂点・軽量）' },
+          { value: 3, label: 'Level 3（642 頂点・64×32〜高解像度 推奨）' },
         ],
       },
       { key: 'embed_dim', label: '埋め込み次元 D', type: 'number', min: 32, max: 512, step: 32 },
@@ -496,7 +496,7 @@ export const NODE_CATALOG: Record<string, OpMeta> = {
     domain: 'Mesh',
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'out' }],
-    defaultParams: { multimesh: true, aggr: 'mean' },
+    defaultParams: { multimesh: false, aggr: 'mean' },
     paramFields: [
       { key: 'multimesh', label: 'Multi-Mesh（階層長距離エッジ）', type: 'boolean' },
       {

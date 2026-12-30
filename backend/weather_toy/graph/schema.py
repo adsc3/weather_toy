@@ -152,9 +152,9 @@ FORCING_FEATURE_CHANNELS: dict[str, int] = {
 
 
 class DatasetConfig(BaseModel):
-    variables: list[str] = Field(default_factory=lambda: ["Z500"])
+    variables: list[str] = Field(default_factory=lambda: ["Z500", "T850", "U500", "V500", "MSLP"])
     resolution: ResolutionKey = "64x32"
-    start_year: int = 2010
+    start_year: int = 2015
     end_year: int = 2020
     step_hours: Literal[6, 12, 24] = 6
     history_steps: Literal[1, 2] = 2
@@ -162,8 +162,8 @@ class DatasetConfig(BaseModel):
     use_forcing: bool = True
     static_features: list[str] | None = None
     forcing_features: list[str] | None = None
-    train_end_year: int = 2017
-    val_year: int = 2018
+    train_end_year: int = 2018
+    val_year: int = 2019
 
     def grid_shape(self) -> tuple[int, int]:
         spec = get_resolution_spec(self.resolution)
@@ -657,13 +657,13 @@ def _infer_single_op(
             )
             return {}, 0, 0, errs
         h, w = inp.dims[1], inp.dims[2]
-        m_lat = max(1, min(h, int(p.get("modes_lat", 12))))
-        m_lon = max(1, min(w // 2 + 1, int(p.get("modes_lon", 20))))
-        hidden = max(16, int(p.get("hidden_dim", d_in)))
-        # Block-diagonal / low-rank complex spectral mixing (AFNO-style)
-        params = 2 * (m_lat * m_lon * d_in // max(1, d_in // 16)) * 2 + 2 * d_in * hidden
-        params = max(params, 2 * d_in * d_in)
-        flops = 4 * h * w * d_in * d_in // 2 + int(5 * h * w * d_in * 6)
+        m_lat = max(1, int(p.get("modes_lat", 12)))
+        m_lon = max(1, int(p.get("modes_lon", 20)))
+        eff_ml = min((h + 1) // 2, m_lat)
+        eff_mn = min(w // 2 + 1, m_lon)
+        # Per-mode +/- lat complex weights + bias-free complex channel mixing
+        params = 4 * m_lat * m_lon * d_in + 2 * d_in * d_in
+        flops = 4 * (2 * eff_ml) * eff_mn * d_in * d_in + int(5 * h * w * d_in * 6)
         return {"out": _format_shape(inp.domain, [1, h, w, d_in])}, params, flops, errs
 
     if op == "MLP":
@@ -690,7 +690,7 @@ def _infer_single_op(
         h, w = inp.dims[1], inp.dims[2]
         v = _ico_nodes(lvl)
         e_g2m = h * w * min(k, v)
-        params = d_in * embed_dim + 2 * embed_dim * embed_dim + 12 * embed_dim
+        params = d_in * embed_dim + 2 * embed_dim * embed_dim + 17 * embed_dim
         flops = 2 * (h * w * d_in * embed_dim + e_g2m * embed_dim * embed_dim + v * embed_dim * embed_dim)
         return {"out": _format_shape("Mesh", [1, v, embed_dim])}, params, flops, errs
 
@@ -709,7 +709,7 @@ def _infer_single_op(
             return {}, 0, 0, errs
         multimesh = bool(p.get("multimesh", True))
         e = _ico_edges(lvl, multimesh)
-        params = 6 * d_in * d_in + 9 * d_in
+        params = 6 * d_in * d_in + 14 * d_in
         flops = 2 * (2 * v * d_in * d_in + e * d_in * d_in + 3 * v * d_in * d_in)
         return {"out": inp}, params, flops, errs
 
@@ -727,7 +727,7 @@ def _infer_single_op(
         out_dim = int(p.get("out_dim", d_in // 2 if d_in >= 64 else d_in))
         k = max(1, min(6, int(p.get("k_neighbors", 3))))
         g = lat_size * lon_size
-        params = d_in * out_dim + out_dim * out_dim + 7 * out_dim
+        params = d_in * out_dim + out_dim * out_dim + 12 * out_dim
         flops = 2 * (v * d_in * out_dim + g * out_dim * out_dim + g * min(k, v) * out_dim)
         return {"out": _format_shape("Grid", [1, lat_size, lon_size, out_dim])}, params, flops, errs
 
@@ -800,7 +800,7 @@ def _estimate_op_act_bytes(
         return 4 * out_elems
 
     if op == "SpectralConv2d":
-        return 12 * out_elems
+        return 44 * out_elems
 
     if op == "CircularConv2d":
         return 2 * in_elems + 4 * out_elems

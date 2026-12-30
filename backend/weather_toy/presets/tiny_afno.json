@@ -1,7 +1,7 @@
 {
   "schema_version": "0.1",
   "name": "AFNO型",
-  "description": "FourCastNet 系 2D FFT スペクトル混合（AFNO/FNO）。全地球の周期境界を自然に扱う高速モデル。",
+  "description": "FourCastNet 系 2D FFT 波数別スペクトル混合（AFNO/FNO）。正負緯度波数と全地球の周期境界を自然に扱うモデル。",
   "macro_graph": {
     "nodes": [
       {
@@ -126,9 +126,9 @@
         {
           "id": "lift",
           "op": "Linear",
-          "label": "Linear Lift (128)",
+          "label": "Linear Lift (96)",
           "params": {
-            "out_dim": 128
+            "out_dim": 96
           },
           "ui": {
             "x": 380,
@@ -199,7 +199,7 @@
           "params": {
             "modes_lat": 12,
             "modes_lon": 20,
-            "hidden_dim": 128
+            "hidden_dim": 96
           },
           "ui": {
             "x": 660,
@@ -233,9 +233,9 @@
           "op": "MLP",
           "label": "MLP (GELU)",
           "params": {
-            "ratio": 3,
+            "ratio": 2,
             "act": "gelu",
-            "out_dim": 128
+            "out_dim": 96
           },
           "ui": {
             "x": 1660,

@@ -49,7 +49,7 @@ export const BUILTIN_PRESETS: ModelIR[] = [
           { id: 'conv', op: 'CircularConv2d', label: 'Spherical Conv 3×3', params: { kernel_size: 3, out_dim: 128, pad_mode: 'spherical' }, ui: { x: 660, y: 70 } },
           { id: 'add1', op: 'Add', label: 'Residual Add 1', params: {}, ui: { x: 1000, y: 250 } },
           { id: 'ln2', op: 'LayerNorm', label: 'LayerNorm 2', params: { eps: 1e-5 }, ui: { x: 1320, y: 70 } },
-          { id: 'mlp', op: 'MLP', label: 'MLP (SiLU)', params: { ratio: 2, act: 'silu', out_dim: 128 }, ui: { x: 1660, y: 70 } },
+          { id: 'mlp', op: 'MLP', label: 'MLP (SiLU)', params: { ratio: 2, act: 'silu', out_dim: 96 }, ui: { x: 1660, y: 70 } },
           { id: 'add2', op: 'Add', label: 'Residual Add 2', params: {}, ui: { x: 2000, y: 250 } },
           { id: 'out', op: 'Output', label: 'Output', params: { port: 'out' }, ui: { x: 2340, y: 250 } },
         ],
@@ -82,12 +82,12 @@ export const BUILTIN_PRESETS: ModelIR[] = [
   {
     schema_version: '0.1',
     name: 'ViT型',
-    description: 'ClimaX / Pangu 系パッチ Transformer。Pre-LN 構成・2×2 パッチ（512トークン）・残差予測。',
+    description: 'ClimaX / Pangu 系パッチ Transformer。Pre-LN 構成・2×2 パッチ（512トークン）・学習位置埋め込み・6層・残差予測。',
     macro_graph: {
       nodes: [
         { id: 'in', op: 'WeatherInput', label: 'WeatherInput (64×32)', params: { history_steps: 2, static: true, forcing: true }, ui: { x: 40, y: 175 } },
         { id: 'enc', op: 'Subgraph', label: 'Encoder: PatchEmbed', params: { ref: 'patch_encoder' }, ui: { x: 385, y: 55 } },
-        { id: 'proc', op: 'RepeatBlock', label: 'Processor: ViT Block', params: { ref: 'vit_block', repeat: 4, share_weights: false }, ui: { x: 730, y: 55 } },
+        { id: 'proc', op: 'RepeatBlock', label: 'Processor: ViT Block', params: { ref: 'vit_block', repeat: 6, share_weights: false }, ui: { x: 730, y: 55 } },
         { id: 'dec', op: 'Subgraph', label: 'Decoder: Unpatchify', params: { ref: 'patch_decoder' }, ui: { x: 1075, y: 55 } },
         { id: 'head', op: 'ForecastHead', label: 'ForecastHead', params: { mode: 'residual_diff_norm' }, ui: { x: 1420, y: 175 } },
       ],
@@ -104,7 +104,7 @@ export const BUILTIN_PRESETS: ModelIR[] = [
         domain: 'Grid',
         nodes: [
           { id: 'pin', op: 'Input', label: 'Input (Grid)', params: { port: 'in' }, ui: { x: 40, y: 140 } },
-          { id: 'patch', op: 'PatchEmbed', label: 'PatchEmbed 2×2', params: { patch_size: 2, embed_dim: 128, pos_embed: 'sin2d' }, ui: { x: 380, y: 140 } },
+          { id: 'patch', op: 'PatchEmbed', label: 'PatchEmbed 2×2', params: { patch_size: 2, embed_dim: 128, pos_embed: 'learned' }, ui: { x: 380, y: 140 } },
           { id: 'pout', op: 'Output', label: 'Output (Tokens)', params: { port: 'out' }, ui: { x: 720, y: 140 } },
         ],
         edges: [
@@ -153,12 +153,12 @@ export const BUILTIN_PRESETS: ModelIR[] = [
   {
     schema_version: '0.1',
     name: 'GNN型',
-    description: 'GraphCast 系 球面正二十面体マルチメッシュ GNN。極の歪みや経度の継ぎ目がない等方球面グラフ構造。',
+    description: 'GraphCast 系 球面正二十面体メッシュ GNN（Ico L3: 642頂点・ローカル接平面 ENU FiLM）。極の歪みや経度の継ぎ目がない等方球面グラフ構造。',
     macro_graph: {
       nodes: [
         { id: 'in', op: 'WeatherInput', label: 'WeatherInput (64×32)', params: { history_steps: 2, static: true, forcing: true }, ui: { x: 40, y: 175 } },
         { id: 'enc', op: 'Subgraph', label: 'Encoder: Grid→Mesh', params: { ref: 'mesh_encoder' }, ui: { x: 385, y: 55 } },
-        { id: 'proc', op: 'RepeatBlock', label: 'Processor: GNN Block', params: { ref: 'gnn_block', repeat: 4, share_weights: false }, ui: { x: 730, y: 55 } },
+        { id: 'proc', op: 'RepeatBlock', label: 'Processor: GNN Block', params: { ref: 'gnn_block', repeat: 6, share_weights: false }, ui: { x: 730, y: 55 } },
         { id: 'dec', op: 'Subgraph', label: 'Decoder: Mesh→Grid', params: { ref: 'mesh_decoder' }, ui: { x: 1075, y: 55 } },
         { id: 'head', op: 'ForecastHead', label: 'ForecastHead', params: { mode: 'residual_diff_norm' }, ui: { x: 1420, y: 175 } },
       ],
@@ -175,7 +175,7 @@ export const BUILTIN_PRESETS: ModelIR[] = [
         domain: 'Grid',
         nodes: [
           { id: 'min', op: 'Input', label: 'Input (Grid)', params: { port: 'in' }, ui: { x: 40, y: 140 } },
-          { id: 'g2m', op: 'GridToMesh', label: 'Grid→Mesh (Ico L2)', params: { mesh_level: 2, embed_dim: 128, k_neighbors: 3 }, ui: { x: 380, y: 140 } },
+          { id: 'g2m', op: 'GridToMesh', label: 'Grid→Mesh (Ico L3)', params: { mesh_level: 3, embed_dim: 96, k_neighbors: 3 }, ui: { x: 380, y: 140 } },
           { id: 'mout', op: 'Output', label: 'Output (Mesh)', params: { port: 'out' }, ui: { x: 720, y: 140 } },
         ],
         edges: [
@@ -188,10 +188,10 @@ export const BUILTIN_PRESETS: ModelIR[] = [
         nodes: [
           { id: 'in', op: 'Input', label: 'Input (Mesh)', params: { port: 'in' }, ui: { x: 30, y: 250 } },
           { id: 'ln1', op: 'LayerNorm', label: 'LayerNorm 1', params: { eps: 1e-5 }, ui: { x: 320, y: 70 } },
-          { id: 'mpnn', op: 'MeshGraphConv', label: 'MeshGraphConv', params: { multimesh: true, aggr: 'mean' }, ui: { x: 660, y: 70 } },
+          { id: 'mpnn', op: 'MeshGraphConv', label: 'MeshGraphConv', params: { multimesh: false, aggr: 'mean' }, ui: { x: 660, y: 70 } },
           { id: 'add1', op: 'Add', label: 'Residual Add 1', params: {}, ui: { x: 1000, y: 250 } },
           { id: 'ln2', op: 'LayerNorm', label: 'LayerNorm 2', params: { eps: 1e-5 }, ui: { x: 1320, y: 70 } },
-          { id: 'mlp', op: 'MLP', label: 'MLP (SiLU)', params: { ratio: 2, act: 'silu', out_dim: 128 }, ui: { x: 1660, y: 70 } },
+          { id: 'mlp', op: 'MLP', label: 'MLP (SiLU)', params: { ratio: 2, act: 'silu', out_dim: 96 }, ui: { x: 1660, y: 70 } },
           { id: 'add2', op: 'Add', label: 'Residual Add 2', params: {}, ui: { x: 2000, y: 250 } },
           { id: 'out', op: 'Output', label: 'Output (Mesh)', params: { port: 'out' }, ui: { x: 2340, y: 250 } },
         ],
@@ -224,7 +224,7 @@ export const BUILTIN_PRESETS: ModelIR[] = [
   {
     schema_version: '0.1',
     name: 'AFNO型',
-    description: 'FourCastNet 系 2D FFT スペクトル混合（AFNO/FNO）。全地球の周期境界を自然に扱う高速モデル。',
+    description: 'FourCastNet 系 2D FFT 波数別スペクトル混合（AFNO/FNO）。正負緯度波数と全地球の周期境界を自然に扱うモデル。',
     macro_graph: {
       nodes: [
         { id: 'in', op: 'WeatherInput', label: 'WeatherInput (64×32)', params: { history_steps: 2, static: true, forcing: true }, ui: { x: 40, y: 175 } },
@@ -246,7 +246,7 @@ export const BUILTIN_PRESETS: ModelIR[] = [
         domain: 'Grid',
         nodes: [
           { id: 'lin', op: 'Input', label: 'Input', params: { port: 'in' }, ui: { x: 40, y: 140 } },
-          { id: 'lift', op: 'Linear', label: 'Linear Lift (128)', params: { out_dim: 128 }, ui: { x: 380, y: 140 } },
+          { id: 'lift', op: 'Linear', label: 'Linear Lift (96)', params: { out_dim: 96 }, ui: { x: 380, y: 140 } },
           { id: 'lout', op: 'Output', label: 'Output', params: { port: 'out' }, ui: { x: 720, y: 140 } },
         ],
         edges: [
@@ -259,10 +259,10 @@ export const BUILTIN_PRESETS: ModelIR[] = [
         nodes: [
           { id: 'in', op: 'Input', label: 'Input', params: { port: 'in' }, ui: { x: 30, y: 250 } },
           { id: 'ln1', op: 'RMSNorm', label: 'RMSNorm 1', params: { eps: 1e-6 }, ui: { x: 320, y: 70 } },
-          { id: 'spec', op: 'SpectralConv2d', label: 'SpectralConv (2D FFT)', params: { modes_lat: 12, modes_lon: 20, hidden_dim: 128 }, ui: { x: 660, y: 70 } },
+          { id: 'spec', op: 'SpectralConv2d', label: 'SpectralConv (2D FFT)', params: { modes_lat: 12, modes_lon: 20, hidden_dim: 96 }, ui: { x: 660, y: 70 } },
           { id: 'add1', op: 'Add', label: 'Residual Add 1', params: {}, ui: { x: 1000, y: 250 } },
           { id: 'ln2', op: 'RMSNorm', label: 'RMSNorm 2', params: { eps: 1e-6 }, ui: { x: 1320, y: 70 } },
-          { id: 'mlp', op: 'MLP', label: 'MLP (GELU)', params: { ratio: 3, act: 'gelu', out_dim: 128 }, ui: { x: 1660, y: 70 } },
+          { id: 'mlp', op: 'MLP', label: 'MLP (GELU)', params: { ratio: 2, act: 'gelu', out_dim: 96 }, ui: { x: 1660, y: 70 } },
           { id: 'add2', op: 'Add', label: 'Residual Add 2', params: {}, ui: { x: 2000, y: 250 } },
           { id: 'out', op: 'Output', label: 'Output', params: { port: 'out' }, ui: { x: 2340, y: 250 } },
         ],

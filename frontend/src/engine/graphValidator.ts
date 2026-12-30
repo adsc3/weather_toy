@@ -389,9 +389,13 @@ function inferOp(
         const bridge = inp.domain === 'Mesh' ? 'Mesh→Grid (MeshToGrid)' : 'Unpatchify または Tokens→Grid';
         return { outs: {}, params: 0, flops: 0, errs: [`[${scope}:${node.id}] SpectralConv2d は Grid 入力が必要です（現在: ${inp.domain}）。手前に ${bridge} を挟んでください。`] };
       }
-      const hidden = Math.max(16, Number(p.hidden_dim ?? dIn));
-      const params = Math.max(2 * dIn * dIn, 2 * dIn * hidden);
-      return { outs: { out: inp }, params, flops: 2 * inp.dims[1] * inp.dims[2] * dIn * dIn, errs };
+      const mLat = Math.max(1, Math.round(Number(p.modes_lat ?? 12)));
+      const mLon = Math.max(1, Math.round(Number(p.modes_lon ?? 20)));
+      const effMl = Math.min(Math.floor((inp.dims[1] + 1) / 2), mLat);
+      const effMn = Math.min(Math.floor(inp.dims[2] / 2) + 1, mLon);
+      const params = 4 * mLat * mLon * dIn + 2 * dIn * dIn;
+      const flops = 4 * (2 * effMl) * effMn * dIn * dIn + Math.floor(5 * inp.dims[1] * inp.dims[2] * dIn * 6);
+      return { outs: { out: inp }, params, flops, errs };
     }
     case 'GridToMesh': {
       if (inp.domain !== 'Grid') {
@@ -404,7 +408,7 @@ function inferOp(
       const w = inp.dims[2];
       const v = icoNodes(lvl);
       const eG2m = h * w * Math.min(k, v);
-      const params = dIn * ed + 2 * ed * ed + 12 * ed;
+      const params = dIn * ed + 2 * ed * ed + 17 * ed;
       const flops = 2 * (h * w * dIn * ed + eG2m * ed * ed + v * ed * ed);
       return { outs: { out: fmt('Mesh', [1, v, ed]) }, params, flops, errs };
     }
@@ -419,7 +423,7 @@ function inferOp(
       }
       const multimesh = p.multimesh === undefined ? true : Boolean(p.multimesh);
       const e = icoEdges(lvl, multimesh);
-      const params = 6 * dIn * dIn + 9 * dIn;
+      const params = 6 * dIn * dIn + 14 * dIn;
       const flops = 2 * (2 * v * dIn * dIn + e * dIn * dIn + 3 * v * dIn * dIn);
       return { outs: { out: inp }, params, flops, errs };
     }
@@ -435,7 +439,7 @@ function inferOp(
       const od = Number(p.out_dim ?? (dIn >= 64 ? Math.floor(dIn / 2) : dIn));
       const k = Math.max(1, Math.min(6, Math.round(Number(p.k_neighbors ?? 3))));
       const g = latSize * lonSize;
-      const params = dIn * od + od * od + 7 * od;
+      const params = dIn * od + od * od + 12 * od;
       const flops = 2 * (v * dIn * od + g * od * od + g * Math.min(k, v) * od);
       return { outs: { out: fmt('Grid', [1, latSize, lonSize, od]) }, params, flops, errs };
     }
@@ -507,7 +511,7 @@ function estimateOpActBytes(
     return (inElems + outElems + spat * hidden * hiddenMult) * 2;
   }
   if (op === 'LayerNorm' || op === 'RMSNorm' || op === 'GroupNorm') return 4 * outElems;
-  if (op === 'SpectralConv2d') return 12 * outElems;
+  if (op === 'SpectralConv2d') return 44 * outElems;
   if (op === 'CircularConv2d') return 2 * inElems + 4 * outElems;
   if (
     op === 'PatchEmbed' ||

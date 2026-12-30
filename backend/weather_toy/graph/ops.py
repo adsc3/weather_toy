@@ -74,10 +74,12 @@ class PatchEmbed(nn.Module):
     def _build_sin2d(h: int, w: int, dim: int) -> torch.Tensor:
         half = max(2, dim // 2)
         y = torch.linspace(0.0, 1.0, h)[:, None]
-        x = torch.linspace(0.0, 1.0, w)[None, :]
-        freqs = torch.exp(torch.linspace(0.0, math.log(16.0), max(1, half // 2)))
-        yy = y[..., None] * freqs * 2.0 * math.pi
-        xx = x[..., None] * freqs * 2.0 * math.pi
+        x = torch.arange(w, dtype=torch.float32)[None, :] / max(1, w)
+        n_freqs = max(1, half // 2)
+        lat_freqs = torch.exp(torch.linspace(0.0, math.log(16.0), n_freqs))
+        lon_freqs = torch.arange(1, n_freqs + 1, dtype=torch.float32)
+        yy = y[..., None] * lat_freqs * 2.0 * math.pi
+        xx = x[..., None] * lon_freqs * 2.0 * math.pi
         pe_y = torch.cat([yy.sin(), yy.cos()], dim=-1).expand(h, w, -1)
         pe_x = torch.cat([xx.sin(), xx.cos()], dim=-1).expand(h, w, -1)
         pe = torch.cat([pe_y, pe_x], dim=-1).reshape(1, h * w, -1)
@@ -291,20 +293,37 @@ class MultiHeadSelfAttention(nn.Module):
 
 
 class SpectralConv2d(nn.Module):
-    """Lightweight AFNO/FNO-style 2D FFT spatial mixer (Channel-Last)."""
+    """AFNO/FNO-style 2D FFT spatial mixer (Channel-Last) with +/- lat modes and per-mode complex weights."""
 
     def __init__(self, dim: int, modes_lat: int = 12, modes_lon: int = 20) -> None:
         super().__init__()
-        self.modes_lat = modes_lat
-        self.modes_lon = modes_lon
-        self.w_real = nn.Linear(dim, dim)
-        self.w_imag = nn.Linear(dim, dim)
+        self.modes_lat = max(1, int(modes_lat))
+        self.modes_lon = max(1, int(modes_lon))
+        # Per-mode complex weights enable wavenumber-dependent phase shift / advection
+        self.w_pos_real = nn.Parameter(torch.randn(self.modes_lat, self.modes_lon, dim) * 0.02 + 1.0)
+        self.w_pos_imag = nn.Parameter(torch.randn(self.modes_lat, self.modes_lon, dim) * 0.02)
+        self.w_neg_real = nn.Parameter(torch.randn(self.modes_lat, self.modes_lon, dim) * 0.02 + 1.0)
+        self.w_neg_imag = nn.Parameter(torch.randn(self.modes_lat, self.modes_lon, dim) * 0.02)
+        # Bias-free complex channel mixing avoids spurious DC / sinc spikes
+        self.w_real = nn.Linear(dim, dim, bias=False)
+        self.w_imag = nn.Linear(dim, dim, bias=False)
+
+    def _mix_slice(
+        self,
+        sl: torch.Tensor,
+        wr: torch.Tensor,
+        wi: torch.Tensor,
+    ) -> torch.Tensor:
+        mr = sl.real * wr - sl.imag * wi
+        mi = sl.real * wi + sl.imag * wr
+        or_ = self.w_real(mr) - self.w_imag(mi)
+        oi_ = self.w_real(mi) + self.w_imag(mr)
+        return torch.complex(or_.float(), oi_.float())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from contextlib import nullcontext
 
-        b, h, w, _d = x.shape
-        # Disable autocast and compute FFT + complex linear in fp32 for stability under bf16/fp16 AMP
+        b, h, w, d = x.shape
         orig_dtype = x.dtype
         ctx = (
             torch.amp.autocast(device_type=x.device.type, enabled=False)
@@ -313,13 +332,33 @@ class SpectralConv2d(nn.Module):
         )
         with ctx:
             spec = torch.fft.rfft2(x.float(), dim=(1, 2), norm="ortho")
-            ml = min(self.modes_lat, h)
-            mn = min(self.modes_lon, spec.shape[2])
-            out = torch.zeros_like(spec)
-            sl = spec[:, :ml, :mn, :]
-            r = self.w_real(sl.real) - self.w_imag(sl.imag)
-            im = self.w_real(sl.imag) + self.w_imag(sl.real)
-            out[:, :ml, :mn, :] = torch.complex(r.float(), im.float())
+            w_f = spec.shape[2]
+            ml_pos = min(self.modes_lat, (h + 1) // 2)
+            ml_neg = min(self.modes_lat, h - ml_pos)
+            mn = min(self.modes_lon, w_f)
+
+            op = self._mix_slice(
+                spec[:, :ml_pos, :mn, :],
+                self.w_pos_real[:ml_pos, :mn],
+                self.w_pos_imag[:ml_pos, :mn],
+            )
+            if ml_neg > 0:
+                on = self._mix_slice(
+                    spec[:, h - ml_neg :, :mn, :],
+                    self.w_neg_real[:ml_neg, :mn],
+                    self.w_neg_imag[:ml_neg, :mn],
+                )
+                mid_h = h - ml_pos - ml_neg
+                if mid_h > 0:
+                    mid = torch.zeros((b, mid_h, mn, d), device=x.device, dtype=op.dtype)
+                    out_low = torch.cat([op, mid, on], dim=1)
+                else:
+                    out_low = torch.cat([op, on], dim=1)
+            else:
+                out_low = op
+
+            pad_w = w_f - mn
+            out = F.pad(out_low, (0, 0, 0, pad_w)) if pad_w > 0 else out_low
             y = torch.fft.irfft2(out, s=(h, w), dim=(1, 2), norm="ortho")
         return y.to(orig_dtype)
 
@@ -358,6 +397,33 @@ def infer_icosahedron_level(num_nodes: int) -> int:
     )
 
 
+def local_tangent_edge_attr(
+    src_xyz: torch.Tensor,
+    dst_xyz: torch.Tensor,
+    scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute longitudinally equivariant edge features in the receiver's local ENU frame.
+
+    Returns (edge_attr[..., 4], raw_chord_dist[..., 1]) where edge_attr is
+    normalized (d_east, d_north, d_radial, chord_dist) / scale.
+    """
+    x, y, z = dst_xyz[..., 0], dst_xyz[..., 1], dst_xyz[..., 2]
+    r_xy = torch.sqrt(x * x + y * y)
+    safe_r = r_xy.clamp(min=1e-6)
+    ex = torch.where(r_xy > 1e-6, -y / safe_r, torch.zeros_like(x))
+    ey = torch.where(r_xy > 1e-6, x / safe_r, torch.ones_like(y))
+    ez = torch.zeros_like(z)
+    e_east = torch.stack([ex, ey, ez], dim=-1)
+    e_north = torch.cross(dst_xyz, e_east, dim=-1)
+    delta = src_xyz - dst_xyz
+    d_east = (delta * e_east).sum(dim=-1, keepdim=True)
+    d_north = (delta * e_north).sum(dim=-1, keepdim=True)
+    d_rad = (delta * dst_xyz).sum(dim=-1, keepdim=True)
+    dist = delta.norm(dim=-1, keepdim=True)
+    norm_s = dist.max().clamp(min=1e-6) if scale is None else max(1e-6, float(scale))
+    return torch.cat([d_east, d_north, d_rad, dist], dim=-1) / norm_s, dist
+
+
 def build_icosahedron_mesh(
     level: int = 2,
     multimesh: bool = True,
@@ -368,7 +434,7 @@ def build_icosahedron_mesh(
         mesh_xyz: [V, 3] unit-sphere coordinates
         src_idx:  [E] directed source vertex indices
         dst_idx:  [E] directed target vertex indices
-        edge_attr:[E, 4] relative geometric features (dx, dy, dz, chord_dist)
+        edge_attr:[E, 4] local tangent-frame features (d_east, d_north, d_radial, chord_dist)
     """
     lvl = max(1, min(3, int(level)))
     phi = (1.0 + math.sqrt(5.0)) / 2.0
@@ -440,9 +506,7 @@ def build_icosahedron_mesh(
     mesh_xyz = torch.tensor(verts, dtype=torch.float32)
     src_idx = torch.tensor(src_list, dtype=torch.long)
     dst_idx = torch.tensor(dst_list, dtype=torch.long)
-    delta = mesh_xyz[dst_idx] - mesh_xyz[src_idx]
-    dist = delta.norm(dim=-1, keepdim=True)
-    edge_attr = torch.cat([delta, dist], dim=-1)
+    edge_attr, _ = local_tangent_edge_attr(mesh_xyz[src_idx], mesh_xyz[dst_idx])
     return mesh_xyz, src_idx, dst_idx, edge_attr
 
 
@@ -503,19 +567,22 @@ class GridToMesh(nn.Module):
             m_idx = torch.cat([m_idx, orphans], dim=0)
             in_deg = torch.bincount(m_idx, minlength=num_nodes)
 
-        delta = mesh_xyz[m_idx] - grid_xyz[g_idx]
-        dist = delta.norm(dim=-1, keepdim=True)
-        edge_attr = torch.cat([delta, dist], dim=-1)
-        deg_inv = (1.0 / in_deg.float().clamp(min=1.0)).reshape(1, num_nodes, 1)
+        edge_attr, dist = local_tangent_edge_attr(grid_xyz[g_idx], mesh_xyz[m_idx])
+        d_scale = dist.mean().clamp(min=1e-3)
+        inv_d = 1.0 / (dist.squeeze(-1) + 0.5 * d_scale)
+        w_sum = torch.zeros(num_nodes, dtype=torch.float32)
+        w_sum.index_add_(0, m_idx, inv_d)
+        edge_weight = inv_d / w_sum[m_idx].clamp(min=1e-6)
 
         self.register_buffer("mesh_xyz", mesh_xyz)
         self.register_buffer("src_idx", g_idx)
         self.register_buffer("dst_idx", m_idx)
         self.register_buffer("edge_attr", edge_attr)
-        self.register_buffer("deg_inv", deg_inv)
+        self.register_buffer("edge_weight", edge_weight.reshape(1, -1, 1))
 
         self.grid_proj = nn.Linear(in_dim, self.embed_dim)
-        self.edge_proj = nn.Linear(4, self.embed_dim)
+        self.edge_proj = nn.Linear(4, self.embed_dim * 2)
+        nn.init.zeros_(self.edge_proj.bias)
         self.msg_proj = nn.Linear(self.embed_dim, self.embed_dim)
         self.mesh_pos_proj = nn.Linear(3, self.embed_dim)
         self.node_proj = nn.Linear(self.embed_dim, self.embed_dim)
@@ -523,11 +590,13 @@ class GridToMesh(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, h, w, c = x.shape
         g = self.grid_proj(x.reshape(b, h * w, c))
-        e = self.edge_proj(self.edge_attr)
-        msg = self.msg_proj(F.silu(g[:, self.src_idx, :] + e.unsqueeze(0)))
+        e_scale, e_shift = self.edge_proj(self.edge_attr).chunk(2, dim=-1)
+        msg = self.msg_proj(
+            F.silu(g[:, self.src_idx, :] * (1.0 + e_scale.unsqueeze(0)) + e_shift.unsqueeze(0))
+        )
+        msg = msg * self.edge_weight.to(msg.dtype)
         agg = torch.zeros(b, self.num_nodes, self.embed_dim, device=x.device, dtype=msg.dtype)
         agg.index_add_(1, self.dst_idx, msg)
-        agg = agg * self.deg_inv.to(msg.dtype)
         m_pos = self.mesh_pos_proj(self.mesh_xyz).unsqueeze(0)
         return self.node_proj(F.silu(agg + m_pos))
 
@@ -561,10 +630,11 @@ class MeshGraphConv(nn.Module):
         self.register_buffer("edge_attr", edge_attr)
         self.register_buffer("deg_inv", deg_inv)
 
-        # Factored edge MLP: W_src h_u + W_dst h_v + W_e e_uv (identical to Linear(2D+4, D) with lower VRAM)
+        # Factored edge MLP with FiLM directional conditioning in local ENU frame
         self.src_proj = nn.Linear(self.dim, self.dim)
         self.dst_proj = nn.Linear(self.dim, self.dim, bias=False)
-        self.edge_proj = nn.Linear(4, self.dim)
+        self.edge_proj = nn.Linear(4, self.dim * 2)
+        nn.init.zeros_(self.edge_proj.bias)
         self.msg_proj = nn.Linear(self.dim, self.dim)
         self.node_fc1 = nn.Linear(self.dim * 2, self.dim)
         self.node_fc2 = nn.Linear(self.dim, self.dim)
@@ -573,8 +643,9 @@ class MeshGraphConv(nn.Module):
         b, v, d = x.shape
         u = self.src_proj(x)
         w = self.dst_proj(x)
-        e = self.edge_proj(self.edge_attr)
-        msg = self.msg_proj(F.silu(u[:, self.src_idx, :] + w[:, self.dst_idx, :] + e.unsqueeze(0)))
+        e_scale, e_shift = self.edge_proj(self.edge_attr).chunk(2, dim=-1)
+        base = u[:, self.src_idx, :] + w[:, self.dst_idx, :]
+        msg = self.msg_proj(F.silu(base * (1.0 + e_scale.unsqueeze(0)) + e_shift.unsqueeze(0)))
         agg = torch.zeros(b, v, d, device=x.device, dtype=msg.dtype)
         agg.index_add_(1, self.dst_idx, msg)
         if self.aggr == "mean":
@@ -608,10 +679,12 @@ class MeshToGrid(nn.Module):
 
         sim = grid_xyz @ mesh_xyz.T  # [G, V]
         _, mesh_idx = torch.topk(sim, k=k, dim=1)  # [G, k]
-        delta = grid_xyz[:, None, :] - mesh_xyz[mesh_idx]  # [G, k, 3]
-        dist = delta.norm(dim=-1, keepdim=True)  # [G, k, 1]
-        edge_attr = torch.cat([delta, dist], dim=-1)  # [G, k, 4]
-        inv_d = 1.0 / (dist.squeeze(-1) + 1e-3)
+        edge_attr, dist = local_tangent_edge_attr(
+            mesh_xyz[mesh_idx],
+            grid_xyz[:, None, :].expand(-1, k, -1),
+        )  # [G, k, 4], [G, k, 1]
+        d_scale = dist.mean().clamp(min=1e-3)
+        inv_d = 1.0 / (dist.squeeze(-1) + 0.5 * d_scale)
         dist_weights = inv_d / inv_d.sum(dim=-1, keepdim=True)  # [G, k]
 
         self.register_buffer("mesh_idx", mesh_idx)
@@ -619,14 +692,15 @@ class MeshToGrid(nn.Module):
         self.register_buffer("dist_weights", dist_weights)
 
         self.mesh_proj = nn.Linear(in_dim, self.out_dim)
-        self.edge_proj = nn.Linear(4, self.out_dim)
+        self.edge_proj = nn.Linear(4, self.out_dim * 2)
+        nn.init.zeros_(self.edge_proj.bias)
         self.out_proj = nn.Linear(self.out_dim, self.out_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b = x.shape[0]
         u = self.mesh_proj(x)
-        e = self.edge_proj(self.edge_attr)
-        msg = F.silu(u[:, self.mesh_idx, :] + e.unsqueeze(0))
+        e_scale, e_shift = self.edge_proj(self.edge_attr).chunk(2, dim=-1)
+        msg = F.silu(u[:, self.mesh_idx, :] * (1.0 + e_scale.unsqueeze(0)) + e_shift.unsqueeze(0))
         agg = (msg * self.dist_weights[None, :, :, None].to(msg.dtype)).sum(dim=2)
         return self.out_proj(agg).reshape(b, self.lat, self.lon, self.out_dim)
 

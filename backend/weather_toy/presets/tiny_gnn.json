@@ -1,7 +1,7 @@
 {
   "schema_version": "0.1",
   "name": "GNN型",
-  "description": "GraphCast 系 球面正二十面体マルチメッシュ GNN。極の歪みや経度の継ぎ目がない等方球面グラフ構造。",
+  "description": "GraphCast 系 球面正二十面体メッシュ GNN（Ico L3: 642頂点・ローカル接平面 ENU FiLM）。極の歪みや経度の継ぎ目がない等方球面グラフ構造。",
   "macro_graph": {
     "nodes": [
       {
@@ -36,7 +36,7 @@
         "label": "Processor: GNN Block",
         "params": {
           "ref": "gnn_block",
-          "repeat": 4,
+          "repeat": 6,
           "share_weights": false
         },
         "ui": {
@@ -126,10 +126,10 @@
         {
           "id": "g2m",
           "op": "GridToMesh",
-          "label": "Grid→Mesh (Ico L2)",
+          "label": "Grid→Mesh (Ico L3)",
           "params": {
-            "mesh_level": 2,
-            "embed_dim": 128,
+            "mesh_level": 3,
+            "embed_dim": 96,
             "k_neighbors": 3
           },
           "ui": {
@@ -199,7 +199,7 @@
           "op": "MeshGraphConv",
           "label": "MeshGraphConv",
           "params": {
-            "multimesh": true,
+            "multimesh": false,
             "aggr": "mean"
           },
           "ui": {
@@ -236,7 +236,7 @@
           "params": {
             "ratio": 2,
             "act": "silu",
-            "out_dim": 128
+            "out_dim": 96
           },
           "ui": {
             "x": 1660,

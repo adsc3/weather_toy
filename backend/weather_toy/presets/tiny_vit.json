@@ -1,7 +1,7 @@
 {
   "schema_version": "0.1",
   "name": "ViT型",
-  "description": "ClimaX / Pangu 系パッチ Transformer。Pre-LN 構成・2×2 パッチ（512トークン）・残差予測。",
+  "description": "ClimaX / Pangu 系パッチ Transformer。Pre-LN 構成・2×2 パッチ（512トークン）・学習位置埋め込み・6層・残差予測。",
   "macro_graph": {
     "nodes": [
       {
@@ -36,7 +36,7 @@
         "label": "Processor: ViT Block",
         "params": {
           "ref": "vit_block",
-          "repeat": 4,
+          "repeat": 6,
           "share_weights": false
         },
         "ui": {
@@ -130,7 +130,7 @@
           "params": {
             "patch_size": 2,
             "embed_dim": 128,
-            "pos_embed": "sin2d"
+            "pos_embed": "learned"
           },
           "ui": {
             "x": 380,
