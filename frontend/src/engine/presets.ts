@@ -49,7 +49,7 @@ export const BUILTIN_PRESETS: ModelIR[] = [
           { id: 'conv', op: 'CircularConv2d', label: 'Spherical Conv 3×3', params: { kernel_size: 3, out_dim: 128, pad_mode: 'spherical' }, ui: { x: 660, y: 70 } },
           { id: 'add1', op: 'Add', label: 'Residual Add 1', params: {}, ui: { x: 1000, y: 250 } },
           { id: 'ln2', op: 'LayerNorm', label: 'LayerNorm 2', params: { eps: 1e-5 }, ui: { x: 1320, y: 70 } },
-          { id: 'mlp', op: 'MLP', label: 'MLP (SiLU)', params: { ratio: 2, act: 'silu', out_dim: 96 }, ui: { x: 1660, y: 70 } },
+          { id: 'mlp', op: 'MLP', label: 'MLP (SiLU)', params: { ratio: 2, act: 'silu', out_dim: 128 }, ui: { x: 1660, y: 70 } },
           { id: 'add2', op: 'Add', label: 'Residual Add 2', params: {}, ui: { x: 2000, y: 250 } },
           { id: 'out', op: 'Output', label: 'Output', params: { port: 'out' }, ui: { x: 2340, y: 250 } },
         ],
